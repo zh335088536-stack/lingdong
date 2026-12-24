@@ -1,0 +1,1325 @@
+package com.personal.lingdong.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.personal.lingdong.LingDongApp
+import com.personal.lingdong.data.AmapRegeoHelper
+import com.personal.lingdong.data.DiagCategory
+import com.personal.lingdong.data.DiagnosticLogger
+import com.personal.lingdong.data.ShortcutHelper
+import com.personal.lingdong.data.TelemetryAnalyticsEngine
+import com.personal.lingdong.data.VehiclePhotoManager
+import com.personal.lingdong.data.ble.BleProtocolCodec
+import com.personal.lingdong.data.ble.BleProximityManager
+import com.personal.lingdong.data.ble.BleScanUiState
+import com.personal.lingdong.data.ble.BleScannedDevice
+import com.personal.lingdong.data.model.AccentPreset
+import com.personal.lingdong.data.model.ApiResult
+import com.personal.lingdong.data.model.BatteryInfo
+import com.personal.lingdong.data.model.BatterySpecConfig
+import com.personal.lingdong.data.model.BikeInfo
+import com.personal.lingdong.data.model.BleSettings
+import com.personal.lingdong.data.model.CachedVehicleProfile
+import com.personal.lingdong.data.model.CarStatus
+import com.personal.lingdong.data.model.CarSysSettings
+import com.personal.lingdong.data.model.ChargingEvent
+import com.personal.lingdong.data.model.ControlLogEntry
+import com.personal.lingdong.data.model.FenceData
+import com.personal.lingdong.data.model.FirmVersion
+import com.personal.lingdong.data.model.MonthLatestRecord
+import com.personal.lingdong.data.model.OfflineCarStatusCache
+import com.personal.lingdong.data.model.OfflineTripCache
+import com.personal.lingdong.data.model.RegeoProvider
+import com.personal.lingdong.data.model.ShortcutChannel
+import com.personal.lingdong.data.model.SimDetail
+import com.personal.lingdong.data.model.ThemeMode
+import com.personal.lingdong.data.model.TravelSummary
+import com.personal.lingdong.data.model.TravelTrackPoint
+import com.personal.lingdong.data.model.UserCar
+import com.personal.lingdong.data.model.UserProfile
+import com.personal.lingdong.data.model.VehicleCommand
+import com.personal.lingdong.data.model.VoltageCalibrationSummary
+import com.personal.lingdong.data.model.VoltageMileageSample
+import com.personal.lingdong.data.model.WidgetSnapshot
+import com.personal.lingdong.data.mqtt.MqttChannelState
+import com.personal.lingdong.data.mqtt.MqttConnectionState
+import com.personal.lingdong.data.mqtt.TailgMqttManager
+import com.personal.lingdong.widget.VehicleWidgetUpdater
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+sealed interface LoginPhase {
+    data object Idle : LoginPhase
+    data object CaptchaShowing : LoginPhase
+    data object VerifyingSlider : LoginPhase
+    data object SendingSms : LoginPhase
+    data class CodeCountdown(val secondsLeft: Int) : LoginPhase
+    data object LoggingIn : LoginPhase
+    data object Success : LoginPhase
+    data class Error(val message: String) : LoginPhase
+}
+
+data class LoginUiState(
+    val isLoggedIn: Boolean = false,
+    val phoneDigits: String = "",
+    val smsCode: String = "",
+    val macCode: String = "",
+    val phase: LoginPhase = LoginPhase.Idle,
+    val countdownSeconds: Int = 0,
+    val infoBanner: String? = null,
+    val errorBanner: String? = null
+)
+
+data class DashboardUiState(
+    val isRefreshing: Boolean = false,
+    val cars: List<UserCar> = emptyList(),
+    val activeCar: UserCar? = null,
+    val carStatus: CarStatus? = null,
+    val batteryInfo: BatteryInfo? = null,
+    val simDetail: SimDetail? = null,
+    val sysSettings: CarSysSettings = CarSysSettings(),
+    val ridingDetailMileageKm: Double? = null,
+    val manualTotalMileageKm: Double? = null,
+    val officialCarPhotoUrl: String? = null,
+    val localVehiclePhoto: Bitmap? = null,
+    val resolvedAddress: String? = null,
+    val batterySpec: BatterySpecConfig = BatterySpecConfig(),
+    val calibrationSummary: VoltageCalibrationSummary = VoltageCalibrationSummary(),
+    val loadingTileKey: String? = null,
+    val recentlyCompletedTileKey: String? = null,
+    val toastMessage: String? = null,
+    val lastUpdatedText: String = "尚未刷新",
+    val errorBanner: String? = null
+) {
+    val displayTotalMileageKm: Double?
+        get() = manualTotalMileageKm ?: ridingDetailMileageKm
+}
+
+data class TripsUiState(
+    val selectedMonth: String = currentMonthString(),
+    val isLoading: Boolean = false,
+    val monthRecord: MonthLatestRecord? = null,
+    val pageTotalMileageKm: Double? = null,
+    val pageTotalTimeSeconds: Long? = null,
+    val trips: List<TravelSummary> = emptyList(),
+    val errorMessage: String? = null,
+    val selectedTrip: TravelSummary? = null,
+    val isDetailLoading: Boolean = false,
+    val trackPoints: List<TravelTrackPoint> = emptyList(),
+    val detailError: String? = null
+)
+
+data class ProfileUiState(
+    val userProfile: UserProfile? = null,
+    val bikeInfo: BikeInfo? = null,
+    val firmVersion: FirmVersion? = null,
+    val fenceData: FenceData? = null,
+    val isLoadingFence: Boolean = false,
+    val isSavingFence: Boolean = false,
+    val fenceFeedback: String? = null,
+    val manualTotalMileageKm: Double? = null,
+    val ridingDetailMileageKm: Double? = null,
+    val batterySpec: BatterySpecConfig = BatterySpecConfig(),
+    val voltageMileageSamples: List<VoltageMileageSample> = emptyList(),
+    val chargingEvents: List<ChargingEvent> = emptyList(),
+    val isActiveChargingSession: Boolean = false,
+    val calibrationSummary: VoltageCalibrationSummary = VoltageCalibrationSummary(),
+    val controlLogs: List<ControlLogEntry> = emptyList(),
+    val bleSettings: BleSettings = BleSettings(),
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val accentPreset: AccentPreset = AccentPreset.FOREST_GREEN,
+    val regeoProvider: RegeoProvider = RegeoProvider.AMAP,
+    val regeoApiKey: String = "",
+    val amapSdkKey: String = "",
+    val verboseLogging: Boolean = false,
+    val hasLocalVehiclePhoto: Boolean = false,
+    val fallbackFrame: String = "",
+    val toastMessage: String? = null,
+    val cachedVehicles: List<CachedVehicleProfile> = emptyList(),
+    val ecuSettings: CarSysSettings = CarSysSettings(),
+    val currentLat: Double? = null,
+    val currentLng: Double? = null
+)
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val app = application as LingDongApp
+    private val store = app.credentialStore
+    private val api = app.apiClient
+
+    @Volatile
+    private var pendingCommandForReceipt: VehicleCommand? = null
+
+    private val mqttManager = TailgMqttManager(
+        context = application.applicationContext,
+        onStatusMessage = { topic, payload -> handleMqttStatusPush(topic, payload) },
+        onFeedback = { msg -> showToast(msg) }
+    )
+    val mqttState: StateFlow<MqttChannelState> = mqttManager.state
+
+    private val bleManager = BleProximityManager(app)
+    val bleScanState: StateFlow<BleScanUiState> = bleManager.scanState
+
+    private val _loginState = MutableStateFlow(
+        LoginUiState(
+            isLoggedIn = store.isLoggedIn(),
+            macCode = store.getOrCreateMacCode()
+        )
+    )
+    val loginState: StateFlow<LoginUiState> = _loginState.asStateFlow()
+
+    private val initialOfflineCar = store.loadOfflineCarStatus()?.let { c ->
+        CarStatus(
+            carId = c.carId,
+            carName = c.carName,
+            frame = c.frame,
+            modelType = c.modelType,
+            imei = c.imei,
+            imeiGps = null,
+            mqHost = store.mqHost,
+            mqPort = store.mqPort,
+            mqUsername = store.mqUsername,
+            mqPassword = store.mqPassword,
+            online = c.online,
+            acc = c.acc,
+            defenceStatus = c.defenceStatus,
+            charging = c.charging,
+            soc = c.soc,
+            voltage = c.voltage,
+            estimateRange = c.estimateRange,
+            maxMileage = null,
+            totalMileage = c.totalMileage,
+            lat = c.lat,
+            lng = c.lng,
+            isGps = c.isGps,
+            updateTime = c.updateTime,
+            carPhoto = c.carPhoto
+        )
+    }
+
+    private val _dashboardState = MutableStateFlow(
+        DashboardUiState(
+            carStatus = initialOfflineCar,
+            manualTotalMileageKm = store.manualTotalMileageKm,
+            officialCarPhotoUrl = store.carPhotoUrl ?: initialOfflineCar?.carPhoto,
+            localVehiclePhoto = VehiclePhotoManager.loadSavedBitmap(app),
+            batterySpec = store.loadBatterySpec(),
+            lastUpdatedText = initialOfflineCar?.updateTime?.takeLast(8) ?: "离线缓存"
+        )
+    )
+    val dashboardState: StateFlow<DashboardUiState> = _dashboardState.asStateFlow()
+
+    private val initialOfflineTrip = store.loadOfflineTripSummary()
+    private val _tripsState = MutableStateFlow(
+        TripsUiState(
+            pageTotalMileageKm = initialOfflineTrip?.totalMileageKm,
+            pageTotalTimeSeconds = initialOfflineTrip?.totalTimeSeconds,
+            monthRecord = initialOfflineTrip?.let {
+                MonthLatestRecord(
+                    month = it.month.ifBlank { currentMonthString() },
+                    totalMileageKm = it.totalMileageKm,
+                    tripCount = it.tripCount,
+                    totalTimeSeconds = it.totalTimeSeconds
+                )
+            }
+        )
+    )
+    val tripsState: StateFlow<TripsUiState> = _tripsState.asStateFlow()
+
+    private val _profileState = MutableStateFlow(
+        ProfileUiState(
+            manualTotalMileageKm = store.manualTotalMileageKm,
+            batterySpec = store.loadBatterySpec(),
+            voltageMileageSamples = store.loadVoltageMileageSamples(),
+            chargingEvents = store.loadChargingEvents(),
+            isActiveChargingSession = store.activeChargeStartMs != null,
+            calibrationSummary = TelemetryAnalyticsEngine.computeCalibration(
+                samples = store.loadVoltageSocSamples(),
+                currentVoltage = store.lastSampleVoltage,
+                reportedSoc = store.lastSampleSoc,
+                reportedRangeKm = null
+            ),
+            controlLogs = store.loadControlLogs(),
+            bleSettings = store.loadBleSettings(),
+            themeMode = store.themeMode,
+            accentPreset = store.accentPreset,
+            regeoProvider = store.regeoProvider,
+            regeoApiKey = store.regeoApiKey.orEmpty(),
+            amapSdkKey = store.amapSdkKey.orEmpty(),
+            verboseLogging = store.verboseLoggingEnabled,
+            hasLocalVehiclePhoto = VehiclePhotoManager.getPhotoFile(app).exists(),
+            fallbackFrame = store.frame.orEmpty(),
+            cachedVehicles = store.loadCachedVehicles(),
+            currentLat = initialOfflineCar?.lat,
+            currentLng = initialOfflineCar?.lng
+        )
+    )
+    val profileState: StateFlow<ProfileUiState> = _profileState.asStateFlow()
+
+    private var pollingJob: Job? = null
+    private var countdownJob: Job? = null
+    private var toastJob: Job? = null
+
+    init {
+        if (store.isLoggedIn()) {
+            loadInitialAuthenticatedData()
+            startAutoPolling()
+        }
+    }
+
+    // ==================== 登录状态机 ====================
+
+    fun onPhoneChanged(raw: String) {
+        _loginState.update { it.copy(phoneDigits = raw.filter { c -> c.isDigit() }.take(11), errorBanner = null) }
+    }
+
+    fun onSmsCodeChanged(raw: String) {
+        _loginState.update { it.copy(smsCode = raw.filter { c -> c.isDigit() }.take(6), errorBanner = null) }
+    }
+
+    fun requestCaptcha() {
+        if (_loginState.value.phoneDigits.length != 11) {
+            setLoginError("请输入 11 位手机号码")
+            return
+        }
+        _loginState.update { it.copy(phase = LoginPhase.CaptchaShowing, errorBanner = null, infoBanner = null) }
+    }
+
+    fun dismissCaptcha() {
+        _loginState.update {
+            val next = if (it.countdownSeconds > 0) LoginPhase.CodeCountdown(it.countdownSeconds) else LoginPhase.Idle
+            it.copy(phase = next)
+        }
+    }
+
+    fun onCaptchaError(msg: String) = setLoginError(msg)
+
+    fun onCaptchaTicketReceived(ticket: String, randstr: String) {
+        val phone = _loginState.value.phoneDigits
+        _loginState.update { it.copy(phase = LoginPhase.VerifyingSlider, errorBanner = null, infoBanner = "滑块校验中...") }
+        viewModelScope.launch {
+            when (val verify = api.verifySlider(ticket, randstr)) {
+                is ApiResult.Success -> {
+                    _loginState.update { it.copy(phase = LoginPhase.SendingSms, infoBanner = "正在发送短信验证码...") }
+                    when (val sms = api.requestSmsLoginCode(phone, verify.data.captchaPassToken)) {
+                        is ApiResult.Success -> {
+                            _loginState.update { it.copy(infoBanner = sms.data, errorBanner = null) }
+                            startSmsCountdown()
+                        }
+                        is ApiResult.AuthExpired -> setLoginError(sms.message)
+                        is ApiResult.Error -> setLoginError(sms.message)
+                    }
+                }
+                is ApiResult.AuthExpired -> setLoginError(verify.message)
+                is ApiResult.Error -> setLoginError(verify.message)
+            }
+        }
+    }
+
+    fun submitSmsLogin() {
+        val phone = _loginState.value.phoneDigits
+        val code = _loginState.value.smsCode
+        if (phone.length != 11) {
+            setLoginError("请输入 11 位手机号码")
+            return
+        }
+        if (code.length < 4) {
+            setLoginError("请输入 6 位短信验证码")
+            return
+        }
+        _loginState.update { it.copy(phase = LoginPhase.LoggingIn, errorBanner = null, infoBanner = null) }
+        viewModelScope.launch {
+            when (val res = api.loginWithSms(phone, code)) {
+                is ApiResult.Success -> {
+                    countdownJob?.cancel()
+                    _loginState.update {
+                        it.copy(
+                            isLoggedIn = true,
+                            smsCode = "",
+                            phase = LoginPhase.Success,
+                            countdownSeconds = 0,
+                            errorBanner = null,
+                            infoBanner = null
+                        )
+                    }
+                    loadInitialAuthenticatedData()
+                    startAutoPolling()
+                }
+                is ApiResult.AuthExpired -> setLoginError(res.message)
+                is ApiResult.Error -> setLoginError(res.message)
+            }
+        }
+    }
+
+    private fun startSmsCountdown() {
+        countdownJob?.cancel()
+        countdownJob = viewModelScope.launch {
+            for (sec in 60 downTo 1) {
+                _loginState.update { it.copy(countdownSeconds = sec, phase = LoginPhase.CodeCountdown(sec)) }
+                delay(1000L)
+            }
+            _loginState.update { it.copy(countdownSeconds = 0, phase = LoginPhase.Idle) }
+        }
+    }
+
+    private fun setLoginError(message: String) {
+        _loginState.update { it.copy(phase = LoginPhase.Error(message), errorBanner = message, infoBanner = null) }
+    }
+
+    // ==================== 首页刷新、车辆图片优先级与逆地理编码 ====================
+
+    private fun loadInitialAuthenticatedData() {
+        viewModelScope.launch {
+            when (val profileRes = api.getUserProfile()) {
+                is ApiResult.Success -> _profileState.update { it.copy(userProfile = profileRes.data) }
+                is ApiResult.AuthExpired -> {
+                    handleSessionExpired(profileRes.message)
+                    return@launch
+                }
+                is ApiResult.Error -> Unit
+            }
+        }
+        refreshDashboard()
+    }
+
+    fun refreshDashboard() {
+        if (!store.isLoggedIn() || _dashboardState.value.isRefreshing) return
+        _dashboardState.update { it.copy(isRefreshing = true, errorBanner = null) }
+
+        viewModelScope.launch {
+            var lastError: String? = null
+            var bikePhotoUrl: String? = null
+            var statusPhotoUrl: String? = null
+            var pagePhotoUrl: String? = null
+
+            // 1. 实时车况
+            var status: CarStatus? = null
+            when (val res = api.getCarStatus()) {
+                is ApiResult.Success -> {
+                    status = res.data
+                    statusPhotoUrl = res.data.carPhoto?.takeIf { it.startsWith("https://", true) }
+                    _dashboardState.update { it.copy(carStatus = res.data) }
+                    val latestBle = store.loadBleSettings()
+                    _profileState.update { it.copy(bleSettings = latestBle) }
+                    if (latestBle.requiresBackgroundGuard) {
+                        com.personal.lingdong.service.BleAutoControlService.syncWithSettings(app, latestBle)
+                    }
+
+                    // 智能推断标称电压（当用户未手动锁定标称电压时）
+                    val currentSpec = store.loadBatterySpec()
+                    if (currentSpec.autoInferredVoltage && res.data.voltage != null) {
+                        val inferred = TelemetryAnalyticsEngine.inferNominalVoltage(res.data.voltage)
+                        val updatedSpec = currentSpec.copy(nominalVoltage = inferred)
+                        _dashboardState.update { it.copy(batterySpec = updatedSpec) }
+                        _profileState.update { it.copy(batterySpec = updatedSpec) }
+                    }
+                }
+                is ApiResult.AuthExpired -> {
+                    handleSessionExpired(res.message)
+                    _dashboardState.update { it.copy(isRefreshing = false) }
+                    return@launch
+                }
+                is ApiResult.Error -> lastError = res.message
+            }
+
+            // 2. 车辆列表
+            when (val carsRes = api.getUserCarPage()) {
+                is ApiResult.Success -> {
+                    val cars = carsRes.data
+                    val active = cars.firstOrNull { it.carId == status?.carId }
+                        ?: cars.firstOrNull { it.isSupportedNewPlatform }
+                        ?: cars.firstOrNull()
+                    if (active != null) {
+                        store.saveCarInfo(active)
+                        pagePhotoUrl = active.carPhoto?.takeIf { it.startsWith("https://", true) }
+                    }
+                    _dashboardState.update { it.copy(cars = cars, activeCar = active) }
+                }
+                is ApiResult.AuthExpired -> {
+                    handleSessionExpired(carsRes.message)
+                    _dashboardState.update { it.copy(isRefreshing = false) }
+                    return@launch
+                }
+                is ApiResult.Error -> Unit
+            }
+
+            // 3. 并发获取车辆档案（getBikeInfo）与固件版本（app/car/firmVersion 需传 imei）
+            val carId = status?.carId?.takeIf { it.isNotBlank() } ?: store.carId
+            val imei = status?.imei?.takeIf { it.isNotBlank() } ?: store.imei
+            val frameFallback = status?.frame?.takeIf { it.isNotBlank() }
+                ?: _dashboardState.value.activeCar?.frame?.takeIf { it.isNotBlank() }
+                ?: store.frame.orEmpty()
+            if (frameFallback.isNotBlank()) {
+                _profileState.update { it.copy(fallbackFrame = frameFallback) }
+            }
+
+            if (!carId.isNullOrBlank()) {
+                when (val bikeRes = api.getBikeInfo(carId)) {
+                    is ApiResult.Success -> {
+                        bikePhotoUrl = bikeRes.data.carPhoto?.takeIf { it.startsWith("https://", true) }
+                        if (bikeRes.data.frame.isNotBlank()) {
+                            store.frame = bikeRes.data.frame
+                        }
+                        _profileState.update {
+                            it.copy(
+                                bikeInfo = bikeRes.data,
+                                fallbackFrame = bikeRes.data.frame.ifBlank { it.fallbackFrame }
+                            )
+                        }
+                    }
+                    else -> Unit
+                }
+                launch {
+                    (api.getCarSysSettings(carId, imei) as? ApiResult.Success)?.let { r ->
+                        _dashboardState.update { it.copy(sysSettings = r.data) }
+                        _profileState.update { it.copy(ecuSettings = r.data) }
+                    }
+                }
+                launch {
+                    (api.getFenceData(carId) as? ApiResult.Success)?.let { r ->
+                        _profileState.update { it.copy(fenceData = r.data) }
+                    }
+                }
+            }
+
+            if (!imei.isNullOrBlank()) {
+                launch {
+                    (api.getFirmVersion(imei) as? ApiResult.Success)?.let { r ->
+                        _profileState.update { it.copy(firmVersion = r.data) }
+                        if (!carId.isNullOrBlank()) {
+                            store.upsertCachedVehicle(
+                                CachedVehicleProfile(
+                                    carId = carId,
+                                    centralVersion = r.data.centralVersion,
+                                    bleVersion = r.data.bleVersion,
+                                    motorCtrlVersion = r.data.motorCtrlVersion
+                                )
+                            )
+                            _profileState.update { it.copy(cachedVehicles = store.loadCachedVehicles()) }
+                        }
+                    }
+                }
+            }
+
+            // 按优先级解析官方车辆图片：getBikeInfo.carPhoto > carStatus.carPhoto > userCarPage.carPhoto
+            val resolvedCarPhoto = bikePhotoUrl ?: statusPhotoUrl ?: pagePhotoUrl ?: store.carPhotoUrl
+            if (!resolvedCarPhoto.isNullOrBlank()) {
+                store.carPhotoUrl = resolvedCarPhoto
+                _dashboardState.update { it.copy(officialCarPhotoUrl = resolvedCarPhoto) }
+            }
+
+            // 保存多车隔离档案 + 离线车况缓存
+            if (status != null) {
+                if (status.carId.isNotBlank()) {
+                    store.upsertCachedVehicle(
+                        CachedVehicleProfile(
+                            carId = status.carId,
+                            carName = status.carName,
+                            frame = status.frame,
+                            imei = status.imei,
+                            modelType = status.modelType,
+                            carPhotoUrl = resolvedCarPhoto,
+                            mqHost = status.mqHost,
+                            mqPort = status.mqPort,
+                            mqUsername = status.mqUsername,
+                            mqPassword = status.mqPassword
+                        )
+                    )
+                }
+                store.saveOfflineCarStatus(
+                    OfflineCarStatusCache(
+                        carId = status.carId,
+                        carName = status.carName,
+                        frame = status.frame,
+                        modelType = status.modelType,
+                        imei = status.imei,
+                        online = status.online,
+                        acc = status.acc,
+                        defenceStatus = status.defenceStatus,
+                        charging = status.charging,
+                        soc = status.soc,
+                        voltage = status.voltage,
+                        estimateRange = status.estimateRange,
+                        totalMileage = status.totalMileage,
+                        lat = status.lat,
+                        lng = status.lng,
+                        isGps = status.isGps,
+                        updateTime = status.updateTime,
+                        carPhoto = resolvedCarPhoto
+                    )
+                )
+                _profileState.update {
+                    it.copy(
+                        cachedVehicles = store.loadCachedVehicles(),
+                        currentLat = status.lat,
+                        currentLng = status.lng
+                    )
+                }
+            }
+
+            // 4. 总里程（getRidingDetail）
+            val carFrame = status?.frame?.takeIf { it.isNotBlank() }
+                ?: _dashboardState.value.activeCar?.frame?.takeIf { it.isNotBlank() }
+                ?: store.frame
+            var ridingMileageKm: Double? = _dashboardState.value.ridingDetailMileageKm
+            when (val mileageRes = api.fetchTotalMileageFromRidingDetail(carFrame)) {
+                is ApiResult.Success -> {
+                    ridingMileageKm = mileageRes.data
+                    _dashboardState.update { it.copy(ridingDetailMileageKm = mileageRes.data) }
+                    _profileState.update { it.copy(ridingDetailMileageKm = mileageRes.data) }
+                }
+                is ApiResult.AuthExpired -> {
+                    handleSessionExpired(mileageRes.message)
+                    _dashboardState.update { it.copy(isRefreshing = false) }
+                    return@launch
+                }
+                is ApiResult.Error -> Unit
+            }
+
+            // 5. 充电事件识别 + 电压-电量/电压-里程校准采样 + 高德逆地理编码
+            if (status != null) {
+                val (events, calibration) = TelemetryAnalyticsEngine.processStatusSnapshot(store, status)
+                TelemetryAnalyticsEngine.recordVoltageMileageSample(
+                    store = store,
+                    voltage = status.voltage,
+                    totalMileageKm = store.manualTotalMileageKm ?: ridingMileageKm
+                )
+                val vmSamples = store.loadVoltageMileageSamples()
+                val smartCalibration = com.personal.lingdong.data.BatteryCalibrationEngine.evaluate(
+                    voltage = status.voltage,
+                    officialSoc = status.soc,
+                    isAccOn = status.acc,
+                    isCharging = status.charging,
+                    currentTotalMileageKm = store.manualTotalMileageKm ?: ridingMileageKm,
+                    spec = _dashboardState.value.batterySpec,
+                    samples = store.loadVoltageSocSamples(),
+                    lastCalibratedSoc = _dashboardState.value.calibrationSummary.calibratedSoc
+                )
+                _dashboardState.update { it.copy(calibrationSummary = smartCalibration) }
+                _profileState.update {
+                    it.copy(
+                        chargingEvents = events,
+                        isActiveChargingSession = store.activeChargeStartMs != null,
+                        calibrationSummary = smartCalibration,
+                        voltageMileageSamples = vmSamples
+                    )
+                }
+
+                val lat = status.lat
+                val lng = status.lng
+                if (lat != null && lng != null && lat in 3.0..54.0 && lng in 73.0..136.0) {
+                    launch {
+                        // 优先调用内置高德 Search SDK 逆地理，未配置 AMAP_API_KEY 时回退可选 Web Key
+                        val addr = AmapRegeoHelper.resolveAddress(app, lat, lng)
+                            ?: store.regeoApiKey?.let { key ->
+                                api.reverseGeocode(lat, lng, store.regeoProvider, key)
+                            }
+                        if (!addr.isNullOrBlank()) {
+                            _dashboardState.update { it.copy(resolvedAddress = addr) }
+                        }
+                    }
+                }
+            }
+
+            // 6. 电池健康与 SIM 流量
+            when (val batRes = api.getBatteryInfo()) {
+                is ApiResult.Success -> _dashboardState.update { it.copy(batteryInfo = batRes.data) }
+                else -> Unit
+            }
+            val iccid = store.iccid
+            if (!iccid.isNullOrBlank()) {
+                (api.getSimDetail(iccid) as? ApiResult.Success)?.let { r ->
+                    _dashboardState.update { it.copy(simDetail = r.data) }
+                }
+            }
+
+            val updatedAt = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
+            _dashboardState.update {
+                it.copy(
+                    isRefreshing = false,
+                    lastUpdatedText = updatedAt,
+                    errorBanner = lastError
+                )
+            }
+
+            syncWidgetSnapshot(status ?: _dashboardState.value.carStatus, updatedAt)
+
+            if (mqttState.value.state == MqttConnectionState.HTTP_FALLBACK && !status?.imei.isNullOrBlank()) {
+                connectMqtt()
+            }
+
+            if (_tripsState.value.trips.isEmpty() && !store.frame.isNullOrBlank()) {
+                loadTrips()
+            }
+        }
+    }
+
+    private fun syncWidgetSnapshot(status: CarStatus?, updatedAt: String) {
+        val accentHex = String.format(Locale.US, "#%06X", (store.accentPreset.darkHex and 0xFFFFFF))
+        val snapshot = WidgetSnapshot(
+            vehicleName = status?.carName
+                ?: _dashboardState.value.activeCar?.displayName
+                ?: store.carName
+                ?: "我的台铃电动车",
+            soc = status?.soc,
+            estimateRange = status?.estimateRange,
+            online = status?.online ?: false,
+            defenceStatus = status?.defenceStatus ?: false,
+            updatedAtText = updatedAt,
+            isLoggedIn = store.isLoggedIn(),
+            accentHex = accentHex
+        )
+        store.saveWidgetSnapshot(snapshot)
+        VehicleWidgetUpdater.updateAll(getApplication())
+    }
+
+    // ==================== 控车指令与本地 ControlLog ====================
+
+    fun executeControlTile(tileKey: String, command: VehicleCommand) {
+        if (_dashboardState.value.loadingTileKey != null) return
+        _dashboardState.update { it.copy(loadingTileKey = tileKey, recentlyCompletedTileKey = null) }
+        pendingCommandForReceipt = command
+
+        mqttManager.sendCommand(command) { success, feedback ->
+            viewModelScope.launch {
+                val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+                val entry = ControlLogEntry(
+                    timestamp = ts,
+                    commandLabel = command.label,
+                    commandKey = command.commandKey,
+                    success = success,
+                    feedback = feedback
+                )
+                val nextLogs = (listOf(entry) + store.loadControlLogs()).take(50)
+                store.saveControlLogs(nextLogs)
+                _profileState.update { it.copy(controlLogs = nextLogs) }
+
+                if (!success) {
+                    pendingCommandForReceipt = null
+                    delay(250L)
+                    _dashboardState.update { it.copy(loadingTileKey = null) }
+                    showToast(feedback)
+                    // 通道未连通时仍于 1.6s 后轻刷一次 carStatus 保持界面状态最新
+                    delay(1600L)
+                    refreshCarStatusOnly()
+                    return@launch
+                }
+
+                // 指令已通过 MQTT 发出：短暂停留加载态后切为完成反馈态
+                delay(320L)
+                _dashboardState.update {
+                    it.copy(loadingTileKey = null, recentlyCompletedTileKey = tileKey)
+                }
+                val isMqttOnline = mqttManager.state.value.state == MqttConnectionState.CONNECTED
+                showToast(
+                    if (isMqttOnline) "「${command.label}」已发送，等待车辆响应"
+                    else feedback
+                )
+
+                // 延迟 1.8s 自动同步一次 carStatus，确认真实状态回执（若 MQTT 尚未推送确认）
+                delay(1800L)
+                val stillWaiting = pendingCommandForReceipt == command
+                if (stillWaiting) {
+                    val refreshed = refreshCarStatusOnly()
+                    pendingCommandForReceipt = null
+                    if (refreshed != null) {
+                        val confirmedMsg = confirmMessageForCommand(command, refreshed)
+                        if (confirmedMsg != null) showToast(confirmedMsg)
+                    }
+                }
+                // 清除瞬时完成态高亮（主要用于寻车 / 开座桶）
+                delay(500L)
+                if (_dashboardState.value.recentlyCompletedTileKey == tileKey) {
+                    _dashboardState.update { it.copy(recentlyCompletedTileKey = null) }
+                }
+            }
+        }
+    }
+
+    private fun handleMqttStatusPush(topic: String, payload: String) {
+        if (!topic.startsWith("S_APP/STATUS/") || payload.isBlank()) return
+        runCatching {
+            val obj = org.json.JSONObject(payload)
+            val data = obj.optJSONObject("data") ?: obj
+            val current = _dashboardState.value.carStatus ?: return
+            val nextDefence = parseOptBool(data, "defenceStatus") ?: current.defenceStatus
+            val nextAcc = parseOptBool(data, "ACC") ?: parseOptBool(data, "acc") ?: current.acc
+            val nextOnline = parseOptBool(data, "online") ?: current.online
+            val nextSoc = data.opt("electricQuantity")?.toString()?.toDoubleOrNull()?.toInt() ?: current.soc
+            val nextVoltage = data.opt("voltage")?.toString()?.toDoubleOrNull() ?: current.voltage
+            val accError = data.opt("accErrorStatus")?.toString()?.toIntOrNull()?.takeIf { it != 0 }
+            val defenceError = data.opt("defenceErrorStatus")?.toString()?.toIntOrNull()?.takeIf { it != 0 }
+
+            val updated = current.copy(
+                defenceStatus = nextDefence,
+                acc = nextAcc,
+                online = nextOnline,
+                soc = nextSoc,
+                voltage = nextVoltage
+            )
+            val updatedAt = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
+            _dashboardState.update { it.copy(carStatus = updated, lastUpdatedText = updatedAt) }
+            syncWidgetSnapshot(updated, updatedAt)
+
+            val pending = pendingCommandForReceipt
+            if (pending != null) {
+                val cmdError = when (pending) {
+                    VehicleCommand.START, VehicleCommand.STOP -> accError
+                    VehicleCommand.LOCK, VehicleCommand.UNLOCK -> defenceError
+                    else -> null
+                }
+                if (cmdError != null) {
+                    pendingCommandForReceipt = null
+                    DiagnosticLogger.log(DiagCategory.ERROR, "MQTT cmd ${pending.commandKey} rejected errCode=$cmdError")
+                    showToast("「${pending.label}」未执行（车辆错误码 $cmdError）")
+                } else {
+                    val confirmed = confirmMessageForCommand(pending, updated)
+                    if (confirmed != null) {
+                        pendingCommandForReceipt = null
+                        showToast(confirmed)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun parseOptBool(obj: org.json.JSONObject, key: String): Boolean? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        return when (val v = obj.opt(key)) {
+            is Boolean -> v
+            is Number -> v.toInt() != 0
+            is String -> v == "1" || v.equals("true", ignoreCase = true)
+            else -> null
+        }
+    }
+
+    private suspend fun refreshCarStatusOnly(): CarStatus? {
+        val res = api.getCarStatus(phoneMode = android.os.Build.MODEL)
+        return if (res is ApiResult.Success) {
+            val updatedAt = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
+            _dashboardState.update { it.copy(carStatus = res.data, lastUpdatedText = updatedAt) }
+            syncWidgetSnapshot(res.data, updatedAt)
+            res.data
+        } else {
+            null
+        }
+    }
+
+    private fun confirmMessageForCommand(command: VehicleCommand, status: CarStatus): String? {
+        return when (command) {
+            VehicleCommand.LOCK -> if (status.defenceStatus == true) "设防成功" else "设防指令已发送，等待车辆响应"
+            VehicleCommand.UNLOCK -> if (status.defenceStatus == false) "解锁成功（已撤防）" else "解锁指令已发送，等待车辆响应"
+            VehicleCommand.START -> if (status.acc == true) "车辆已启动" else "启动指令已发送，等待车辆响应"
+            VehicleCommand.STOP -> if (status.acc == false) "车辆已关闭" else "关闭指令已发送，等待车辆响应"
+            VehicleCommand.SEARCH -> "寻车指令已发送"
+            VehicleCommand.OPEN_CUSHION -> "开座桶指令已发送"
+        }
+    }
+
+    fun selectActiveCar(car: UserCar) {
+        val prevCarId = _dashboardState.value.activeCar?.carId ?: store.carId
+        store.saveCarInfo(car)
+        _dashboardState.update { it.copy(activeCar = car) }
+        val reloadedBle = store.loadBleSettings()
+        _profileState.update { it.copy(bleSettings = reloadedBle) }
+        if (prevCarId != car.carId) {
+            mqttManager.disconnect()
+        }
+        viewModelScope.launch {
+            if (car.carId.isNotBlank()) {
+                when (val res = api.changeUsingCar(car.carId)) {
+                    is ApiResult.AuthExpired -> {
+                        handleSessionExpired(res.message)
+                        return@launch
+                    }
+                    else -> Unit
+                }
+            }
+            refreshDashboard()
+        }
+    }
+
+    // ==================== 车辆照片、主题、电池参数、Regeo、BLE 与调试日志 ====================
+
+    fun onVehiclePhotoPicked(uri: Uri) {
+        viewModelScope.launch {
+            val saved = VehiclePhotoManager.savePickedPhoto(app, uri)
+            if (saved != null) {
+                _dashboardState.update { it.copy(localVehiclePhoto = saved) }
+                _profileState.update { it.copy(hasLocalVehiclePhoto = true) }
+                showToast("自定义爱车照片已保存")
+            } else {
+                showToast("图片读取失败，请重试")
+            }
+        }
+    }
+
+    fun resetVehiclePhoto() {
+        VehiclePhotoManager.deleteSavedPhoto(app)
+        _dashboardState.update { it.copy(localVehiclePhoto = null) }
+        _profileState.update { it.copy(hasLocalVehiclePhoto = false) }
+        showToast("已恢复官方车图 / 默认剪影")
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        store.themeMode = mode
+        _profileState.update { it.copy(themeMode = mode) }
+    }
+
+    fun setAccentPreset(preset: AccentPreset) {
+        store.accentPreset = preset
+        _profileState.update { it.copy(accentPreset = preset) }
+        syncWidgetSnapshot(_dashboardState.value.carStatus, _dashboardState.value.lastUpdatedText)
+    }
+
+    fun saveBatterySpec(spec: BatterySpecConfig) {
+        store.saveBatterySpec(spec)
+        val status = _dashboardState.value.carStatus
+        val recalculated = com.personal.lingdong.data.BatteryCalibrationEngine.evaluate(
+            voltage = status?.voltage,
+            officialSoc = status?.soc,
+            isAccOn = status?.acc == true,
+            isCharging = status?.charging == true,
+            currentTotalMileageKm = _dashboardState.value.displayTotalMileageKm,
+            spec = spec,
+            samples = store.loadVoltageSocSamples(),
+            lastCalibratedSoc = _dashboardState.value.calibrationSummary.calibratedSoc
+        )
+        _dashboardState.update { it.copy(batterySpec = spec, calibrationSummary = recalculated) }
+        _profileState.update { it.copy(batterySpec = spec, calibrationSummary = recalculated) }
+        showToast("已保存电池参数：${spec.nominalVoltage}V ${spec.capacityAh}Ah · ${spec.chemistry.label}")
+    }
+
+    fun markFullChargeAnchor() {
+        val status = _dashboardState.value.carStatus
+        val currentV = status?.voltage?.takeIf { it > 10.0 }
+        val currentKm = _dashboardState.value.displayTotalMileageKm
+        if (currentV == null && currentKm == null) {
+            showToast("请先刷新车况获取当前电压后再标记满电")
+            return
+        }
+        val currentSpec = _dashboardState.value.batterySpec
+        val updatedSpec = currentSpec.copy(
+            fullChargeAnchorV = currentV ?: currentSpec.fullChargeAnchorV,
+            fullChargeAnchorMileageKm = currentKm ?: currentSpec.fullChargeAnchorMileageKm
+        )
+        store.saveBatterySpec(updatedSpec)
+        val recalculated = com.personal.lingdong.data.BatteryCalibrationEngine.evaluate(
+            voltage = currentV,
+            officialSoc = 100,
+            isAccOn = false,
+            isCharging = false,
+            currentTotalMileageKm = currentKm,
+            spec = updatedSpec,
+            samples = store.loadVoltageSocSamples(),
+            lastCalibratedSoc = 100
+        )
+        _dashboardState.update { it.copy(batterySpec = updatedSpec, calibrationSummary = recalculated) }
+        _profileState.update { it.copy(batterySpec = updatedSpec, calibrationSummary = recalculated) }
+        val vText = currentV?.let { String.format(Locale.CHINA, "%.1fV", it) } ?: "--V"
+        val kmText = currentKm?.let { String.format(Locale.CHINA, "%.1f km", it) } ?: "-- km"
+        showToast("已记为满电 100%：$vText · $kmText")
+    }
+
+    fun saveManualTotalMileage(mileageKm: Double?) {
+        store.manualTotalMileageKm = mileageKm
+        val saved = store.manualTotalMileageKm
+        _dashboardState.update { it.copy(manualTotalMileageKm = saved) }
+        _profileState.update { it.copy(manualTotalMileageKm = saved) }
+        showToast(if (saved != null) "已保存手动校准总里程" else "已恢复自动获取总里程")
+    }
+
+    fun clearVoltageCalibrationSamples() {
+        store.clearVoltageSocSamples()
+        val empty = VoltageCalibrationSummary()
+        _dashboardState.update { it.copy(calibrationSummary = empty) }
+        _profileState.update { it.copy(calibrationSummary = empty, voltageMileageSamples = emptyList()) }
+        showToast("已清空本地电压校准样本")
+    }
+
+    fun saveRegeoConfig(provider: RegeoProvider, apiKey: String) {
+        store.regeoProvider = provider
+        store.regeoApiKey = apiKey.trim().ifBlank { null }
+        _profileState.update { it.copy(regeoProvider = provider, regeoApiKey = apiKey.trim()) }
+        showToast("地图逆地理编码配置已保存")
+        refreshDashboard()
+    }
+
+    fun saveAmapSdkKey(apiKey: String) {
+        val clean = apiKey.trim()
+        store.amapSdkKey = clean.ifBlank { null }
+        app.applyAmapSdkKey(clean.ifBlank { null })
+        _profileState.update { it.copy(amapSdkKey = clean) }
+        showToast(
+            if (clean.isNotBlank()) "高德地图 Key 已加密保存并应用（如底图未刷新请重进地图）"
+            else "已清除自定义高德地图 Key"
+        )
+        if (clean.isNotBlank()) refreshDashboard()
+    }
+
+    fun updateBleSettings(settings: BleSettings) {
+        val normalized = if (!settings.autoUnlock) {
+            settings.copy(autoStartAfterUnlock = false)
+        } else {
+            settings
+        }
+        store.saveBleSettings(normalized)
+        _profileState.update { it.copy(bleSettings = normalized) }
+        com.personal.lingdong.service.BleAutoControlService.syncWithSettings(app, normalized)
+        DiagnosticLogger.log(
+            DiagCategory.BLE,
+            "source=AUTO_BLE config enabled=${normalized.enabled} autoUnlock=${normalized.autoUnlock} autoStart=${normalized.autoStartAfterUnlock} leave=${normalized.leaveAction.key} rssi=${normalized.rssiThresholdDbm}dBm cooldown=${normalized.cooldownSeconds}s proto=${normalized.effectiveProtocol.key} manual=${normalized.manualProtocolOverride?.key ?: "auto"}"
+        )
+    }
+
+    fun startBleScan() {
+        val targetMac = _profileState.value.bleSettings.pairedDeviceMac
+            ?: _dashboardState.value.carStatus?.bleMac
+        bleManager.startScan(targetMac = targetMac)
+    }
+
+    fun stopBleScan() = bleManager.stopScan()
+
+    fun pairBleDevice(device: BleScannedDevice) {
+        bleManager.stopScan()
+        val normMac = com.personal.lingdong.data.model.normalizeBleMac(device.address) ?: device.address
+        val next = _profileState.value.bleSettings.copy(
+            enabled = true,
+            pairedDeviceName = device.name,
+            pairedDeviceMac = normMac,
+            bleMacAutoSynced = false
+        )
+        updateBleSettings(next)
+        showToast("已绑定蓝牙设备：${device.name}，正在探测协议...")
+
+        val status = _dashboardState.value.carStatus
+        val hint = next.detectedProtocol ?: BleProtocolCodec.inferPreliminaryProtocol(
+            modelType = status?.modelType ?: store.modelType,
+            isThinkRideBLE = status?.isThinkRideBLE,
+            linkCode = status?.linkCode,
+            hasPasswordInfo = status?.hasPasswordInfo == true
+        )
+        bleManager.probeDeviceProtocol(mac = normMac, preliminaryHint = hint) { match ->
+            store.saveDetectedBleProtocolForCar(
+                targetCarId = status?.carId ?: store.carId,
+                protocol = match.protocol,
+                fromGatt = true
+            )
+            val refreshed = store.loadBleSettings()
+            _profileState.update { it.copy(bleSettings = refreshed) }
+            showToast("蓝牙协议自动识别完成：${match.protocol.label}")
+        }
+    }
+
+    fun setVerboseLogging(enabled: Boolean) {
+        store.verboseLoggingEnabled = enabled
+        DiagnosticLogger.verboseEnabled = enabled
+        _profileState.update { it.copy(verboseLogging = enabled) }
+        DiagnosticLogger.log(DiagCategory.INFO, "Verbose diagnostic mode set to $enabled", forceWrite = true)
+    }
+
+    private fun showToast(message: String) {
+        toastJob?.cancel()
+        _dashboardState.update { it.copy(toastMessage = message) }
+        _profileState.update { it.copy(toastMessage = message) }
+        toastJob = viewModelScope.launch {
+            delay(2800L)
+            _dashboardState.update { it.copy(toastMessage = null) }
+            _profileState.update { it.copy(toastMessage = null) }
+        }
+    }
+
+    // ==================== MQTT 通道 ====================
+
+    fun connectMqtt(userInitiated: Boolean = false) {
+        val status = _dashboardState.value.carStatus
+        mqttManager.connect(
+            host = status?.mqHost ?: store.mqHost,
+            port = status?.mqPort ?: store.mqPort,
+            username = status?.mqUsername ?: store.mqUsername,
+            password = status?.mqPassword ?: store.mqPassword,
+            imei = status?.imei?.takeIf { it.isNotBlank() } ?: store.imei,
+            imeiGps = status?.imeiGps?.takeIf { it.isNotBlank() } ?: store.imeiGps,
+            uid = store.uid,
+            modelType = status?.modelType ?: store.modelType,
+            userInitiated = userInitiated
+        )
+    }
+
+    fun disconnectMqtt() = mqttManager.disconnect()
+
+    // ==================== 行程与轨迹 ====================
+
+    fun loadTrips(month: String = _tripsState.value.selectedMonth) {
+        val frame = _dashboardState.value.carStatus?.frame?.takeIf { it.isNotBlank() }
+            ?: store.frame.orEmpty()
+        val uid = store.uid.orEmpty()
+        _tripsState.update { it.copy(selectedMonth = month, isLoading = true, errorMessage = null) }
+
+        if (frame.isBlank()) {
+            _tripsState.update { it.copy(isLoading = false, errorMessage = "尚未获取车架号，请先在「车况」页刷新一次") }
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                when (val res = api.getDeviceTravel(uid = uid, queryMonth = month, frame = frame)) {
+                    is ApiResult.Success -> {
+                        val totalKm = res.data.totalMileageKm ?: res.data.trips.sumOf { it.mileageKm }
+                        val totalSec = res.data.totalTimeSeconds ?: res.data.trips.sumOf { it.durationSeconds }
+                        val derivedRecord = MonthLatestRecord(
+                            month = month,
+                            totalMileageKm = totalKm,
+                            tripCount = res.data.trips.size,
+                            totalTimeSeconds = totalSec
+                        )
+                        store.saveOfflineTripSummary(
+                            OfflineTripCache(
+                                month = month,
+                                totalMileageKm = totalKm,
+                                tripCount = res.data.trips.size,
+                                totalTimeSeconds = totalSec
+                            )
+                        )
+                        _tripsState.update {
+                            it.copy(
+                                isLoading = false,
+                                monthRecord = derivedRecord,
+                                pageTotalMileageKm = res.data.totalMileageKm,
+                                pageTotalTimeSeconds = res.data.totalTimeSeconds,
+                                trips = res.data.trips,
+                                errorMessage = null
+                            )
+                        }
+                    }
+                    is ApiResult.AuthExpired -> {
+                        _tripsState.update { it.copy(isLoading = false) }
+                        handleSessionExpired(res.message)
+                    }
+                    is ApiResult.Error -> _tripsState.update {
+                        it.copy(isLoading = false, errorMessage = res.message)
+                    }
+                }
+            } catch (e: Exception) {
+                DiagnosticLogger.log(DiagCategory.ERROR, "loadTrips crash guard: ${e.javaClass.simpleName}")
+                _tripsState.update { it.copy(isLoading = false, errorMessage = "行程加载异常，请点击重试") }
+            }
+        }
+    }
+
+    fun shiftTripMonth(delta: Int) {
+        val sdf = SimpleDateFormat("yyyy-MM", Locale.CHINA)
+        val cal = Calendar.getInstance()
+        runCatching { sdf.parse(_tripsState.value.selectedMonth) }.getOrNull()?.let { cal.time = it }
+        cal.add(Calendar.MONTH, delta)
+        loadTrips(sdf.format(cal.time))
+    }
+
+    fun openTripDetail(trip: TravelSummary) {
+        _tripsState.update {
+            it.copy(selectedTrip = trip, isDetailLoading = true, trackPoints = emptyList(), detailError = null)
+        }
+        if (trip.deviceTravelId.isBlank()) {
+            _tripsState.update { it.copy(isDetailLoading = false, trackPoints = emptyList()) }
+            return
+        }
+        viewModelScope.launch {
+            try {
+                when (val res = api.getDeviceTravelDetail(trip.deviceTravelId)) {
+                    is ApiResult.Success -> _tripsState.update {
+                        it.copy(isDetailLoading = false, trackPoints = res.data, detailError = null)
+                    }
+                    is ApiResult.AuthExpired -> {
+                        _tripsState.update { it.copy(isDetailLoading = false, selectedTrip = null) }
+                        handleSessionExpired(res.message)
+                    }
+                    is ApiResult.Error -> _tripsState.update {
+                        it.copy(isDetailLoading = false, detailError = res.message)
+                    }
+                }
+            } catch (e: Exception) {
+                DiagnosticLogger.log(DiagCategory.ERROR, "openTripDetail crash guard: ${e.javaClass.simpleName}")
+                _tripsState.update { it.copy(isDetailLoading = false, detailError = "轨迹明细加载异常，请重试") }
+            }
+        }
+    }
+
+    fun dismissTripDetail() {
+        _tripsState.update { it.copy(selectedTrip = null, trackPoints = emptyList(), detailError = null) }
+    }
+
+    // ==================== 电子围栏与退出 ====================
+
+    fun refreshFenceData() {
+        val carId = _dashboardState.value.carStatus?.carId?.takeIf { it.isNotBlank() } ?: store.carId
+        if (carId.isNullOrBlank()) {
+            _profileState.update { it.copy(fenceFeedback = "尚未获取车辆 ID，请先在车况页刷新") }
+            return
+        }
+        _profileState.update { it.copy(isLoadingFence = true, fenceFeedback = null) }
+        viewModelScope.launch {
+            when (val res = api.getFenceData(carId)) {
+                is ApiResult.Success -> _profileState.update {
+                    it.copy(isLoadingFence = false, fenceData = res.data, fenceFeedback = "已同步云端围栏配置")
+                }
+                is ApiResult.AuthExpired -> {
+                    _profileState.update { it.copy(isLoadingFence = false) }
+                    handleSessionExpired(res.message)
+                }
+                is ApiResult.Error -> _profileState.update {
+                    it.copy(isLoadingFence = false, fenceFeedback = res.message)
+                }
+            }
+        }
+    }
+
+    fun saveFenceData(
+        enabled: Boolean,
+        lat: Double,
+        lng: Double,
+        radius: Int,
+        timeFr: String,
+        timeTo: String
+    ) {
+        val current = _profileState.value.fenceData
+        val status = _dashboardState.value.carStatus
+        val minR = current?.fenceRadiusMin ?: 100
+        val maxR = current?.fenceRadiusMax ?: 5000
+        val safeRadius = radius.coerceIn(minR, maxR)
+
+        val updated = FenceData(
+            carId = current?.carId ?: status?.carId ?: store.carId.orEmpty(),
+            imei = current?.imei ?: status?.imei ?: store.imei.orEmpty(),
+            lat = lat,
+            lng = lng,
+            fenceRadius = safeRadius,
+            fenceRadiusMin = minR,
+            fenceRadiusMax = maxR,
+            fenceSwitch = enabled,
+            fenceTimeFr = timeFr.ifBlank { "00:00" },
+            fenceTimeTo = timeTo.ifBlank { "23:59" }
+        )
+        _profileState.update { it.copy(isSavingFence = true, fenceFeedback = null) }
+        viewModelScope.launch {
+            when (val res = api.updateFenceData(updated)) {
+                is ApiResult.Success -> _profileState.update {
+                    it.copy(isSavingFence = false, fenceData = updated, fenceFeedback = res.data)
+                }
+                is ApiResult.AuthExpired -> {
+                    _profileState.update { it.copy(isSavingFence = false) }
+                    handleSessionExpired(res.message)
+                }
+                is ApiResult.Error -> _profileState.update {
+                    it.copy(isSavingFence = false, fenceFeedback = res.message)
+                }
+            }
+        }
+    }
+
+    fun switchCarByDelta(delta: Int) {
+        val cars = _dashboardState.value.cars
+        if (cars.size < 2) return
+        val curId = _dashboardState.value.activeCar?.carId
+        val curIdx = cars.indexOfFirst { it.carId == curId }.coerceAtLeast(0)
+        val nextIdx = (curIdx + delta + cars.size) % cars.size
+        selectActiveCar(cars[nextIdx])
+    }
+
+    fun pinShortcut(
+        carId: String,
+        carName: String,
+        command: VehicleCommand,
+        channel: ShortcutChannel
+    ) {
+        val (_, feedback) = ShortcutHelper.pinVehicleShortcut(
+            context = app,
+            carId = carId,
+            carName = carName,
+            command = command,
+            channel = channel
+        )
+        showToast(feedback)
+    }
+
+    fun handleShortcutIntent(carId: String?, commandKey: String?, channelKey: String?) {
+        if (!store.isLoggedIn() || commandKey.isNullOrBlank()) return
+        val cmd = VehicleCommand.entries.firstOrNull { it.commandKey == commandKey } ?: return
+        val channel = ShortcutChannel.fromKey(channelKey)
+        DiagnosticLogger.log(DiagCategory.INFO, "Shortcut triggered cmd=${cmd.commandKey} channel=${channel.key}")
+
+        if (channel == ShortcutChannel.BLE) {
+            val protocol = store.loadBleSettings().effectiveProtocol
+            BleProtocolCodec.buildCommandFrame(protocol, cmd)
+            showToast("蓝牙近场已构建「${cmd.label}」${protocol.label}指令帧")
+            return
+        }
+
+        if (!carId.isNullOrBlank()) {
+            val targetCar = _dashboardState.value.cars.firstOrNull { it.carId == carId }
+            if (targetCar != null && targetCar.carId != _dashboardState.value.activeCar?.carId) {
+                selectActiveCar(targetCar)
+            }
+        }
+        executeControlTile(cmd.commandKey, cmd)
+    }
+
+    fun logout() {
+        pollingJob?.cancel()
+        countdownJob?.cancel()
+        bleManager.stopScan()
+        bleManager.closeProbeGatt()
+        com.personal.lingdong.service.BleAutoControlService.stop(app)
+        mqttManager.disconnect()
+        store.clearAll()
+        VehiclePhotoManager.deleteSavedPhoto(app)
+        VehicleWidgetUpdater.updateAll(getApplication())
+        _loginState.value = LoginUiState(isLoggedIn = false, macCode = store.getOrCreateMacCode())
+        _dashboardState.value = DashboardUiState()
+        _tripsState.value = TripsUiState()
+        _profileState.value = ProfileUiState()
+    }
+
+    private fun startAutoPolling() {
+        pollingJob?.cancel()
+        pollingJob = viewModelScope.launch {
+            while (isActive) {
+                delay(45_000L)
+                if (store.isLoggedIn()) refreshDashboard()
+            }
+        }
+    }
+
+    private fun handleSessionExpired(message: String) {
+        pollingJob?.cancel()
+        mqttManager.disconnect()
+        store.authorizationToken = null
+        _loginState.update {
+            it.copy(isLoggedIn = false, phase = LoginPhase.Error(message), errorBanner = message)
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        pollingJob?.cancel()
+        countdownJob?.cancel()
+        bleManager.stopScan()
+        mqttManager.disconnect()
+    }
+}
+
+private fun currentMonthString(): String {
+    return SimpleDateFormat("yyyy-MM", Locale.CHINA).format(Date())
+}

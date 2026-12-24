@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="280dp"
+    android:height="140dp"
+    android:viewportWidth="280"
+    android:viewportHeight="140">
+
+    <!-- Subtle ground reflection -->
+    <path
+        android:fillColor="#182ED3A6"
+        android:pathData="M48,122 C96,116 184,116 232,122 C184,126 96,126 48,122 Z" />
+
+    <!-- Rear wheel -->
+    <path
+        android:fillColor="#1A2029"
+        android:strokeColor="#2ED3A6"
+        android:strokeWidth="2.5"
+        android:pathData="M74,98 m-22,0 a22,22 0 1,0 44,0 a22,22 0 1,0 -44,0" />
+    <path
+        android:fillColor="#090B0E"
+        android:strokeColor="#5F6B7C"
+        android:strokeWidth="1.5"
+        android:pathData="M74,98 m-10,0 a10,10 0 1,0 20,0 a10,10 0 1,0 -20,0" />
+
+    <!-- Front wheel -->
+    <path
+        android:fillColor="#1A2029"
+        android:strokeColor="#2ED3A6"
+        android:strokeWidth="2.5"
+        android:pathData="M208,98 m-22,0 a22,22 0 1,0 44,0 a22,22 0 1,0 -44,0" />
+    <path
+        android:fillColor="#090B0E"
+        android:strokeColor="#5F6B7C"
+        android:strokeWidth="1.5"
+        android:pathData="M208,98 m-10,0 a10,10 0 1,0 20,0 a10,10 0 1,0 -20,0" />
+
+    <!-- Sleek modern electric scooter body silhouette -->
+    <path
+        android:fillColor="#202833"
+        android:strokeColor="#94A0B2"
+        android:strokeWidth="2"
+        android:pathData="M60,72 C76,62 108,60 128,66 L142,84 L172,84 L182,42 L170,34 L188,30 L196,42 L206,74 C216,74 224,80 226,88 L194,88 L184,96 L112,96 C100,82 86,74 60,72 Z" />
+
+    <!-- Seat contour -->
+    <path
+        android:fillColor="#2ED3A6"
+        android:fillAlpha="0.35"
+        android:pathData="M70,64 C90,56 116,56 130,62 C116,66 90,66 70,64 Z" />
+
+    <!-- Headlight accent -->
+    <path
+        android:fillColor="#2ED3A6"
+        android:pathData="M196,42 L206,44 L204,50 L194,48 Z" />
+
+    <!-- Handlebar accent -->
+    <path
+        android:strokeColor="#F3F6FA"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:pathData="M168,34 L186,30" />
+</vector>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">铃动</string>
+    <string name="widget_4x2_name">铃动车况 (4×2)</string>
+    <string name="widget_2x2_name">铃动车况 (2×2)</string>
+    <string name="widget_4x2_desc">显示电量、预估续航、在线/设防状态与快捷入口</string>
+    <string name="widget_2x2_desc">紧凑显示电量、预估续航与在线状态</string>
+    <string name="tile_label">铃动解锁/设防</string>
+</resources>

@@ -1,0 +1,960 @@
+package com.personal.lingdong.service
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothStatusCodes
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.personal.lingdong.LingDongApp
+import com.personal.lingdong.MainActivity
+import com.personal.lingdong.R
+import com.personal.lingdong.data.DiagCategory
+import com.personal.lingdong.data.DiagnosticLogger
+import com.personal.lingdong.data.ble.BleProtocolCodec
+import com.personal.lingdong.data.ble.BleUuids
+import com.personal.lingdong.data.model.ApiResult
+import com.personal.lingdong.data.model.BleLeaveAction
+import com.personal.lingdong.data.model.BleSettings
+import com.personal.lingdong.data.model.CarStatus
+import com.personal.lingdong.data.model.ControlLogEntry
+import com.personal.lingdong.data.model.VehicleCommand
+import com.personal.lingdong.data.model.normalizeBleMac
+import com.personal.lingdong.data.mqtt.MqttConnectionState
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 按需启动的 BLE 近场无感控车前台服务：
+ * - 仅在用户主动开启「靠近自动解锁」或「离开/断连处理」且已配对车辆蓝牙时启动；关闭即立即停止，不平时耗电。
+ * - 息屏/锁屏稳定性策略：
+ *   1. 扫描必传明确 ScanFilter(setDeviceAddress)，符合 Android 息屏硬件过滤要求；
+ *   2. 同步建立 connectGatt(autoConnect = true, TRANSPORT_LE) 后台重连通道，在 onServicesDiscovered 自动识别 78/85/QGJ 协议并完成 QGJ-V2/V1 CCCD 订阅与登录鉴权；
+ *   3. 靠近控车优先通过 BLE GATT 实际 writeCharacteristic 下发，仅 BLE 不可用或写入失败时才回退全局共享 MQTT；
+ *   4. 监听 ACTION_SCREEN_ON / ACTION_USER_PRESENT 唤醒事件做 6 秒快速补扫（LOW_LATENCY -> LOW_POWER）。
+ * - 多重防误触防抖：RSSI 阈值 + 连续 2 次命中 + 断连冷却去重 + carStatus 状态校验。
+ */
+class BleAutoControlService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val gattOpMutex = Mutex()
+    private var scanCallback: ScanCallback? = null
+    private var watchdogJob: Job? = null
+    private var burstRescanJob: Job? = null
+    private var gattReconnectJob: Job? = null
+    private var activeMonitoredMac: String? = null
+    private var activeGatt: BluetoothGatt? = null
+
+    @Volatile
+    private var qgjVariant: BleProtocolCodec.QgjVariant? = null
+
+    @Volatile
+    private var qgjTxChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var qgjRxChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var isQgjNotificationEnabled = false
+
+    @Volatile
+    private var isQgjAuthenticated = false
+
+    @Volatile
+    private var pendingDescriptorWrite: CompletableDeferred<Int>? = null
+
+    @Volatile
+    private var pendingCharWrite: CompletableDeferred<Int>? = null
+
+    private data class PendingQgjAck(
+        val variant: BleProtocolCodec.QgjVariant,
+        val expectedCmdId: Int,
+        val deferred: CompletableDeferred<BleProtocolCodec.QgjFrame> = CompletableDeferred()
+    )
+
+    @Volatile
+    private var pendingQgjAck: PendingQgjAck? = null
+
+    @Volatile
+    private var isGattConnected = false
+
+    @Volatile
+    private var gattConnectStartMs = 0L
+
+    @Volatile
+    private var targetHitCount = 0
+
+    @Volatile
+    private var consecutiveHits = 0
+
+    @Volatile
+    private var isNearSessionActive = false
+
+    @Volatile
+    private var lastNearSignalMs = 0L
+
+    @Volatile
+    private var disconnectedSinceMs = 0L
+
+    @Volatile
+    private var lastAutoTriggerMs = 0L
+
+    @Volatile
+    private var isExecutingAutoAction = false
+
+    @Volatile
+    private var leaveHandledForCurrentDisconnect = false
+
+    private var receiverRegistered = false
+
+    private val systemEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val action = intent?.action ?: return
+            when (action) {
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> {
+                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE wakeup event=$action -> burst rescan")
+                    triggerWakeupBurstRescan()
+                }
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+                    if (state == BluetoothAdapter.STATE_ON) {
+                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE bluetooth adapter ON -> restarting monitor")
+                        val settings = (application as LingDongApp).credentialStore.loadBleSettings()
+                        if (settings.requiresBackgroundGuard && hasRequiredPermissions()) {
+                            startProximityMonitor(settings, forceRestart = true)
+                        }
+                    } else if (state == BluetoothAdapter.STATE_OFF) {
+                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE bluetooth adapter OFF")
+                        closeActiveGatt()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        activeInstance = this
+        ensureNotificationChannels()
+        registerSystemEvents()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as LingDongApp
+        val settings = app.credentialStore.loadBleSettings()
+        if (!settings.requiresBackgroundGuard || !hasRequiredPermissions()) {
+            DiagnosticLogger.log(
+                DiagCategory.BLE,
+                "source=AUTO_BLE service stopped: guardRequired=${settings.requiresBackgroundGuard} permOk=${hasRequiredPermissions()}"
+            )
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val guardNotification = buildGuardNotification(settings)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIF_ID_GUARD,
+                guardNotification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            )
+        } else {
+            startForeground(NOTIF_ID_GUARD, guardNotification)
+        }
+
+        startProximityMonitor(settings, forceRestart = false)
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
+        unregisterSystemEvents()
+        stopProximityMonitor()
+        scope.cancel()
+        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE service destroyed")
+        super.onDestroy()
+    }
+
+    private fun registerSystemEvents() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+            addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(systemEventReceiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(systemEventReceiver, filter)
+            }
+            receiverRegistered = true
+        }
+    }
+
+    private fun unregisterSystemEvents() {
+        if (!receiverRegistered) return
+        receiverRegistered = false
+        runCatching { unregisterReceiver(systemEventReceiver) }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startProximityMonitor(settings: BleSettings, forceRestart: Boolean) {
+        val pairedMac = normalizeBleMac(settings.pairedDeviceMac)
+        if (pairedMac.isNullOrBlank()) {
+            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE monitor aborted: invalid or empty paired MAC")
+            stopSelf()
+            return
+        }
+
+        // 若正在监控同一辆车的 MAC 且非强制重启，仅热更新配置与通知，不清空当前的靠近/离开会话状态
+        if (!forceRestart && scanCallback != null && activeMonitoredMac.equals(pairedMac, ignoreCase = true)) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(NOTIF_ID_GUARD, buildGuardNotification(settings))
+            if (activeGatt == null) {
+                connectBackgroundGatt(pairedMac)
+            }
+            DiagnosticLogger.log(
+                DiagCategory.BLE,
+                "source=AUTO_BLE config hot-reloaded near=$isNearSessionActive gattConnected=$isGattConnected rssiThreshold=${settings.rssiThresholdDbm}dBm leaveAction=${settings.leaveAction.key}"
+            )
+            return
+        }
+
+        stopProximityMonitor()
+
+        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = btManager?.adapter
+        val scanner = adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner
+        if (scanner == null) {
+            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE monitor skipped: bluetooth adapter off")
+            return
+        }
+
+        // 启动时默认视为已断开超过冷却期，确保首次走近可正常触发
+        val now = System.currentTimeMillis()
+        disconnectedSinceMs = now - (settings.cooldownSeconds * 1000L)
+        isNearSessionActive = false
+        consecutiveHits = 0
+        targetHitCount = 0
+        lastNearSignalMs = 0L
+        leaveHandledForCurrentDisconnect = true
+        activeMonitoredMac = pairedMac
+
+        startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_POWER, "LOW_POWER")
+        connectBackgroundGatt(pairedMac)
+
+        _liveProximity.value = LiveBleProximityState(
+            isMonitoring = true,
+            isNearVehicle = false,
+            lastRssiDbm = null
+        )
+        DiagnosticLogger.log(
+            DiagCategory.BLE,
+            "source=AUTO_BLE monitor started autoSynced=${settings.bleMacAutoSynced} scanFilter=MAC_EXACT autoConnectGatt=true rssiThreshold=${settings.rssiThresholdDbm}dBm cooldownSec=${settings.cooldownSeconds} autoUnlock=${settings.autoUnlock} autoStart=${settings.autoStartAfterUnlock} leaveAction=${settings.leaveAction.key}"
+        )
+
+        // 离开 / 真正断连检测 + GATT 活跃 RSSI 轮询看门狗
+        watchdogJob = scope.launch {
+            while (isActive) {
+                delay(3000L)
+                val currentSettings = (application as LingDongApp).credentialStore.loadBleSettings()
+                if (!currentSettings.requiresBackgroundGuard) {
+                    stopSelf()
+                    break
+                }
+                if (isGattConnected) {
+                    runCatching { activeGatt?.readRemoteRssi() }
+                }
+                val t = System.currentTimeMillis()
+                val awayMs = if (lastNearSignalMs > 0L) t - lastNearSignalMs else Long.MAX_VALUE
+                val leaveThresholdMs = currentSettings.leaveDelaySeconds.coerceAtLeast(5) * 1000L
+
+                if (isNearSessionActive && awayMs >= leaveThresholdMs) {
+                    isNearSessionActive = false
+                    consecutiveHits = 0
+                    disconnectedSinceMs = t
+                    _liveProximity.value = LiveBleProximityState(
+                        isMonitoring = true,
+                        isNearVehicle = false,
+                        lastRssiDbm = null
+                    )
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE leave detected awaySec=${awayMs / 1000L} gattConnected=$isGattConnected leaveAction=${currentSettings.leaveAction.key}"
+                    )
+                    if (!leaveHandledForCurrentDisconnect && currentSettings.leaveAction != BleLeaveAction.OFF) {
+                        leaveHandledForCurrentDisconnect = true
+                        triggerLeaveAction(currentSettings)
+                    }
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startFilteredScan(pairedMac: String, scanMode: Int, modeLabel: String) {
+        if (!hasRequiredPermissions()) return
+        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val scanner = btManager?.adapter?.takeIf { it.isEnabled }?.bluetoothLeScanner ?: return
+
+        scanCallback?.let { oldCb ->
+            runCatching { scanner.stopScan(oldCb) }
+            scanCallback = null
+        }
+
+        // 明确指定 setDeviceAddress 的 ScanFilter，确保 Android 息屏/锁屏状态下仍由蓝牙芯片硬件过滤唤醒
+        val filters = listOf(ScanFilter.Builder().setDeviceAddress(pairedMac).build())
+        val scanSettings = ScanSettings.Builder()
+            .setScanMode(scanMode)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+            .build()
+
+        val cb = object : ScanCallback() {
+            override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                val res = result ?: return
+                val addr = normalizeBleMac(res.device?.address) ?: return
+                if (!addr.equals(pairedMac, ignoreCase = true)) return
+                targetHitCount++
+                if (targetHitCount == 1) {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE targetMacHit=true firstRssi=${res.rssi}dBm mode=$modeLabel"
+                    )
+                }
+                handleTargetSignal(res.rssi, source = "SCAN")
+            }
+
+            override fun onScanFailed(errorCode: Int) {
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE scanFailed errorCode=$errorCode mode=$modeLabel targetHitCount=$targetHitCount"
+                )
+            }
+        }
+
+        scanCallback = cb
+        runCatching {
+            scanner.startScan(filters, scanSettings, cb)
+        }.onFailure { e ->
+            DiagnosticLogger.log(
+                DiagCategory.ERROR,
+                "source=AUTO_BLE startScan error=${e.javaClass.simpleName} mode=$modeLabel"
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun triggerWakeupBurstRescan() {
+        val pairedMac = activeMonitoredMac ?: return
+        if (!hasRequiredPermissions()) return
+        if (isGattConnected) {
+            runCatching { activeGatt?.readRemoteRssi() }
+        } else if (activeGatt == null) {
+            connectBackgroundGatt(pairedMac)
+        }
+        burstRescanJob?.cancel()
+        burstRescanJob = scope.launch {
+            startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_LATENCY, "WAKEUP_BURST")
+            delay(WAKEUP_BURST_MS)
+            if (isActive && activeMonitoredMac.equals(pairedMac, ignoreCase = true)) {
+                startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_POWER, "LOW_POWER")
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectBackgroundGatt(pairedMac: String) {
+        if (!hasRequiredPermissions()) return
+        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = btManager?.adapter?.takeIf { it.isEnabled } ?: return
+        val device = runCatching { adapter.getRemoteDevice(pairedMac) }.getOrNull() ?: return
+
+        closeActiveGatt()
+        gattConnectStartMs = System.currentTimeMillis()
+        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE gatt autoConnect=true initiated targetMacHit=true")
+
+        val gattCallback = object : BluetoothGattCallback() {
+            override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                val elapsedMs = if (gattConnectStartMs > 0L) System.currentTimeMillis() - gattConnectStartMs else 0L
+                val statusName = BleProtocolCodec.gattStatusName(status)
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE gattStateChange status=$status($statusName) newState=$newState connectMs=$elapsedMs"
+                )
+                if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
+                    isGattConnected = true
+                    runCatching { gatt.discoverServices() }
+                    runCatching { gatt.readRemoteRssi() }
+                } else {
+                    isGattConnected = false
+                    if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        // GATT_ERROR 133 等异常必须 close 释放客户端资源，再延迟重建 autoConnect 通道
+                        if (status != BluetoothGatt.GATT_SUCCESS) {
+                            runCatching { gatt.close() }
+                            if (activeGatt === gatt) activeGatt = null
+                            scheduleGattReconnect(pairedMac)
+                        }
+                    }
+                }
+            }
+
+            override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                val elapsedMs = if (gattConnectStartMs > 0L) System.currentTimeMillis() - gattConnectStartMs else 0L
+                val services = gatt.services.orEmpty()
+                val app = application as LingDongApp
+                val store = app.credentialStore
+                val currentSettings = store.loadBleSettings()
+                val hint = currentSettings.detectedProtocol ?: BleProtocolCodec.inferPreliminaryProtocol(
+                    modelType = store.modelType,
+                    isThinkRideBLE = null,
+                    linkCode = null,
+                    hasPasswordInfo = false
+                )
+                val match = BleProtocolCodec.detectProtocolFromGattServices(services, hint)
+                val prefixes = services.take(6).joinToString(",") { BleProtocolCodec.shortUuidPrefix(it.uuid) }
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE gattServicesDiscovered status=$status(${BleProtocolCodec.gattStatusName(status)}) serviceCount=${services.size} matchedProtocol=${match?.protocol?.key ?: "unknown"} variant=${match?.variantLabel ?: "none"} servicePrefix=${match?.serviceUuidPrefix ?: "none"} seenPrefixes=[$prefixes] connectMs=$elapsedMs"
+                )
+                if (match != null) {
+                    store.saveDetectedBleProtocolForCar(
+                        targetCarId = store.carId,
+                        protocol = match.protocol,
+                        fromGatt = true
+                    )
+                }
+            }
+
+            override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    handleTargetSignal(rssi, source = "GATT_RSSI")
+                }
+            }
+        }
+
+        activeGatt = runCatching {
+            device.connectGatt(this, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        }.onFailure { e ->
+            DiagnosticLogger.log(DiagCategory.ERROR, "source=AUTO_BLE connectGatt error=${e.javaClass.simpleName}")
+        }.getOrNull()
+    }
+
+    private fun scheduleGattReconnect(pairedMac: String) {
+        gattReconnectJob?.cancel()
+        gattReconnectJob = scope.launch {
+            delay(5000L)
+            if (isActive && activeMonitoredMac.equals(pairedMac, ignoreCase = true) && activeGatt == null) {
+                connectBackgroundGatt(pairedMac)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun closeActiveGatt() {
+        gattReconnectJob?.cancel()
+        gattReconnectJob = null
+        isGattConnected = false
+        val g = activeGatt ?: return
+        activeGatt = null
+        runCatching { g.disconnect() }
+        runCatching { g.close() }
+    }
+
+    private fun handleTargetSignal(rssi: Int, source: String) {
+        val currentSettings = (application as LingDongApp).credentialStore.loadBleSettings()
+        if (!currentSettings.requiresBackgroundGuard) {
+            stopSelf()
+            return
+        }
+
+        val hitNow = System.currentTimeMillis()
+        // 迟滞离开阈值：比靠近阈值低 12dBm（不低于 -90dBm），防止走远后仍收到微弱广播包导致永远不触发离开
+        val leaveRssiDbm = (currentSettings.rssiThresholdDbm - LEAVE_RSSI_HYSTERESIS_DBM).coerceAtLeast(-90)
+        if (rssi >= leaveRssiDbm) {
+            lastNearSignalMs = hitNow
+        }
+
+        if (rssi >= currentSettings.rssiThresholdDbm) {
+            consecutiveHits++
+            if (consecutiveHits >= REQUIRED_CONSECUTIVE_HITS) {
+                val wasDisconnectedLongEnough = !isNearSessionActive &&
+                    (hitNow - disconnectedSinceMs >= currentSettings.cooldownSeconds * 1000L) &&
+                    (hitNow - lastAutoTriggerMs >= currentSettings.cooldownSeconds * 1000L)
+
+                isNearSessionActive = true
+                leaveHandledForCurrentDisconnect = false
+                _liveProximity.value = LiveBleProximityState(
+                    isMonitoring = true,
+                    isNearVehicle = true,
+                    lastRssiDbm = rssi
+                )
+
+                if (currentSettings.autoUnlock && wasDisconnectedLongEnough && !isExecutingAutoAction) {
+                    lastAutoTriggerMs = hitNow
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE approach triggered via=$source rssi=${rssi}dBm threshold=${currentSettings.rssiThresholdDbm}dBm"
+                    )
+                    triggerAutoApproachControl(currentSettings, rssi)
+                }
+            }
+        } else {
+            consecutiveHits = 0
+            if (isNearSessionActive) {
+                _liveProximity.value = _liveProximity.value.copy(lastRssiDbm = rssi)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopProximityMonitor() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+        burstRescanJob?.cancel()
+        burstRescanJob = null
+        closeActiveGatt()
+        activeMonitoredMac = null
+        _liveProximity.value = LiveBleProximityState(
+            isMonitoring = false,
+            isNearVehicle = false,
+            lastRssiDbm = null
+        )
+        val cb = scanCallback ?: return
+        scanCallback = null
+        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        runCatching { btManager?.adapter?.bluetoothLeScanner?.stopScan(cb) }
+    }
+
+    private fun triggerAutoApproachControl(settings: BleSettings, rssi: Int) {
+        isExecutingAutoAction = true
+        scope.launch {
+            try {
+                val app = application as LingDongApp
+                val store = app.credentialStore
+                val api = app.apiClient
+
+                // 1. 强状态校验：确认当前确实为“已设防 / 已断电”，避免重复乱发
+                val statusRes = api.getCarStatus(phoneMode = Build.MODEL)
+                val status = (statusRes as? ApiResult.Success)?.data
+                val isCurrentlyArmed = status?.defenceStatus
+                val isCurrentlyAccOn = status?.acc
+
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE approach check rssi=${rssi}dBm threshold=${settings.rssiThresholdDbm}dBm defenceStatus=$isCurrentlyArmed acc=$isCurrentlyAccOn protocol=${settings.effectiveProtocol.key}"
+                )
+
+                if (isCurrentlyArmed == false && (!settings.autoStartAfterUnlock || isCurrentlyAccOn == true)) {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE skipped: already unlocked (defenceStatus=false, acc=$isCurrentlyAccOn)"
+                    )
+                    return@launch
+                }
+
+                // 2. 构建对应协议近场帧 + 云端 MQTT 协同执行
+                val actionsToRun = buildList {
+                    if (isCurrentlyArmed != false) add(VehicleCommand.UNLOCK)
+                    if (settings.autoStartAfterUnlock && isCurrentlyAccOn != true) add(VehicleCommand.START)
+                }
+                if (actionsToRun.isEmpty()) return@launch
+
+                val effectiveProto = settings.effectiveProtocol
+                actionsToRun.forEach { cmd ->
+                    BleProtocolCodec.buildCommandFrame(effectiveProto, cmd)
+                }
+
+                val imei = status?.imei ?: store.imei
+                val imeiGps = status?.imeiGps ?: store.imeiGps
+                var allSent = false
+                if (!imeiGps.isNullOrBlank() || !imei.isNullOrBlank()) {
+                    val tempMqtt = TailgMqttManager(applicationContext)
+                    tempMqtt.connect(
+                        host = status?.mqHost ?: store.mqHost,
+                        port = status?.mqPort ?: store.mqPort,
+                        username = status?.mqUsername ?: store.mqUsername,
+                        password = status?.mqPassword ?: store.mqPassword,
+                        imei = imei,
+                        imeiGps = imeiGps,
+                        uid = store.uid,
+                        modelType = status?.modelType ?: store.modelType
+                    )
+                    delay(1800L)
+                    var sentCount = 0
+                    for (cmd in actionsToRun) {
+                        tempMqtt.sendCommand(cmd) { ok, _ ->
+                            if (ok) sentCount++
+                        }
+                        delay(700L)
+                    }
+                    delay(600L)
+                    tempMqtt.disconnect()
+                    allSent = sentCount > 0
+                }
+
+                val actionSummary = if (actionsToRun.contains(VehicleCommand.START)) {
+                    "已自动解锁并启动"
+                } else {
+                    "已自动解锁"
+                }
+                val resultText = if (allSent) {
+                    "蓝牙靠近 (${rssi}dBm) · $actionSummary"
+                } else {
+                    "蓝牙靠近 (${rssi}dBm) · 已构建${effectiveProto.label}帧（云控未连通）"
+                }
+
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE executed actions=${actionsToRun.joinToString("+") { it.commandKey }} protocol=${effectiveProto.key} rssi=${rssi}dBm cloudSent=$allSent"
+                )
+                appendAutoControlLog(
+                    commandLabel = if (actionsToRun.contains(VehicleCommand.START)) "无感解锁+启动" else "无感自动解锁",
+                    commandKey = actionsToRun.joinToString("+") { it.commandKey },
+                    success = allSent,
+                    feedback = "[AUTO_BLE] $resultText"
+                )
+                postEventNotification("铃动无感控车", resultText)
+            } catch (e: Exception) {
+                DiagnosticLogger.log(DiagCategory.ERROR, "source=AUTO_BLE approach exception=${e.javaClass.simpleName}")
+            } finally {
+                isExecutingAutoAction = false
+            }
+        }
+    }
+
+    private fun triggerLeaveAction(settings: BleSettings) {
+        scope.launch {
+            try {
+                val app = application as LingDongApp
+                val store = app.credentialStore
+                val api = app.apiClient
+
+                val status1 = (api.getCarStatus(phoneMode = Build.MODEL) as? ApiResult.Success)?.data
+                if (status1 == null) {
+                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave skipped: carStatus unavailable")
+                    return@launch
+                }
+
+                // 已断电且已设防，无需重复执行
+                if (!status1.acc && status1.defenceStatus) {
+                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave skipped: already off & armed")
+                    return@launch
+                }
+
+                if (settings.leaveAction == BleLeaveAction.NOTIFY_ONLY) {
+                    val stateText = if (status1.acc) "车辆仍处于通电开机状态" else "车辆当前未设防"
+                    val msg = "蓝牙已离开超过 ${settings.leaveDelaySeconds} 秒，${stateText}，请注意安全"
+                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave notify posted acc=${status1.acc}")
+                    appendAutoControlLog("离开提醒", "leave_notify", true, "[AUTO_BLE] $msg")
+                    postEventNotification("铃动离开提醒", msg)
+                    return@launch
+                }
+
+                if (settings.leaveAction == BleLeaveAction.CLOUD_LOCK) {
+                    // 仅设防模式：若车辆仍在通电状态，不直接断电，仅记录跳过
+                    if (status1.acc) {
+                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave cloudLock skipped: acc=true (use cloud_stop_lock to power off)")
+                        return@launch
+                    }
+                    val tempMqtt = TailgMqttManager(applicationContext)
+                    tempMqtt.connect(
+                        host = status1.mqHost ?: store.mqHost,
+                        port = status1.mqPort ?: store.mqPort,
+                        username = status1.mqUsername ?: store.mqUsername,
+                        password = status1.mqPassword ?: store.mqPassword,
+                        imei = status1.imei.ifBlank { store.imei.orEmpty() },
+                        imeiGps = status1.imeiGps ?: store.imeiGps,
+                        uid = store.uid,
+                        modelType = status1.modelType ?: store.modelType
+                    )
+                    delay(1800L)
+                    var lockedOk = false
+                    tempMqtt.sendCommand(VehicleCommand.LOCK) { ok, _ -> lockedOk = ok }
+                    delay(800L)
+                    tempMqtt.disconnect()
+
+                    val msg = if (lockedOk) {
+                        "蓝牙已离开（已断电）· 已自动云控设防"
+                    } else {
+                        "蓝牙已离开 · 云控设防未连通，请手动确认设防"
+                    }
+                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave cloudLock ok=$lockedOk")
+                    appendAutoControlLog("离开自动设防", "lock", lockedOk, "[AUTO_BLE] $msg")
+                    postEventNotification("铃动离开设防", msg)
+                    return@launch
+                }
+
+                if (settings.leaveAction == BleLeaveAction.CLOUD_STOP_AND_LOCK) {
+                    var finalStatus = status1
+                    if (status1.acc) {
+                        // 静止安全校验：等待 3 秒再次校验，确认未重新靠近且车辆坐标无明显位移，绝不在骑行中断电
+                        delay(3000L)
+                        if (isNearSessionActive) {
+                            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave stop+lock aborted: user returned")
+                            return@launch
+                        }
+                        val status2 = (api.getCarStatus(phoneMode = Build.MODEL) as? ApiResult.Success)?.data
+                        if (status2 == null) {
+                            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave stop+lock aborted: second carStatus failed")
+                            return@launch
+                        }
+                        finalStatus = status2
+                        if (status1.lat != null && status1.lng != null && status2.lat != null && status2.lng != null &&
+                            status1.lat != 0.0 && status1.lng != 0.0 && status2.lat != 0.0 && status2.lng != 0.0
+                        ) {
+                            val movedMeters = haversineMeters(status1.lat, status1.lng, status2.lat, status2.lng)
+                            if (movedMeters > STATIONARY_MAX_DRIFT_METERS) {
+                                DiagnosticLogger.log(
+                                    DiagCategory.BLE,
+                                    "source=AUTO_BLE leave stop+lock aborted: vehicle moving dist=${String.format(Locale.US, "%.1f", movedMeters)}m"
+                                )
+                                return@launch
+                            }
+                        }
+                    }
+
+                    val commands = buildList {
+                        if (finalStatus.acc) add(VehicleCommand.STOP)
+                        if (!finalStatus.defenceStatus) add(VehicleCommand.LOCK)
+                    }
+                    if (commands.isEmpty()) {
+                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave stop+lock skipped: already off & armed")
+                        return@launch
+                    }
+
+                    val tempMqtt = TailgMqttManager(applicationContext)
+                    tempMqtt.connect(
+                        host = finalStatus.mqHost ?: store.mqHost,
+                        port = finalStatus.mqPort ?: store.mqPort,
+                        username = finalStatus.mqUsername ?: store.mqUsername,
+                        password = finalStatus.mqPassword ?: store.mqPassword,
+                        imei = finalStatus.imei.ifBlank { store.imei.orEmpty() },
+                        imeiGps = finalStatus.imeiGps ?: store.imeiGps,
+                        uid = store.uid,
+                        modelType = finalStatus.modelType ?: store.modelType
+                    )
+                    delay(1800L)
+                    var sentCount = 0
+                    for (cmd in commands) {
+                        tempMqtt.sendCommand(cmd) { ok, _ -> if (ok) sentCount++ }
+                        delay(1000L)
+                    }
+                    delay(600L)
+                    tempMqtt.disconnect()
+
+                    val ok = sentCount > 0
+                    val actionTitle = if (commands.contains(VehicleCommand.STOP)) "离开自动关机+设防" else "离开自动设防"
+                    val msg = if (ok) {
+                        if (commands.contains(VehicleCommand.STOP)) {
+                            "蓝牙已离开且确认驻车静止 · 已自动关机并设防"
+                        } else {
+                            "蓝牙已离开 · 已自动设防"
+                        }
+                    } else {
+                        "蓝牙已离开 · 云控指令未连通，请手动确认关机设防"
+                    }
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE leave executed actions=${commands.joinToString("+") { it.commandKey }} ok=$ok"
+                    )
+                    appendAutoControlLog(actionTitle, commands.joinToString("+") { it.commandKey }, ok, "[AUTO_BLE] $msg")
+                    postEventNotification("铃动离开自动关机", msg)
+                }
+            } catch (e: Exception) {
+                DiagnosticLogger.log(DiagCategory.ERROR, "source=AUTO_BLE leave exception=${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val r = 6371000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
+            kotlin.math.cos(Math.toRadians(lat1)) * kotlin.math.cos(Math.toRadians(lat2)) *
+            kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
+        val c = 2 * kotlin.math.atan2(kotlin.math.sqrt(a), kotlin.math.sqrt(1 - a))
+        return r * c
+    }
+
+    private fun appendAutoControlLog(
+        commandLabel: String,
+        commandKey: String,
+        success: Boolean,
+        feedback: String
+    ) {
+        val store = (application as LingDongApp).credentialStore
+        val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+        val entry = ControlLogEntry(
+            timestamp = ts,
+            commandLabel = commandLabel,
+            commandKey = commandKey,
+            success = success,
+            feedback = feedback
+        )
+        val next = (listOf(entry) + store.loadControlLogs()).take(50)
+        store.saveControlLogs(next)
+    }
+
+    private fun hasRequiredPermissions(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        } else {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun ensureNotificationChannels() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val guardChannel = NotificationChannel(
+                CHANNEL_GUARD,
+                "蓝牙近场无感守护",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "开启蓝牙无感解锁/离开提醒时按需运行，关闭开关自动停止"
+                setShowBadge(false)
+            }
+            val eventChannel = NotificationChannel(
+                CHANNEL_EVENT,
+                "无感控车执行通知",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "自动解锁、启动或离开设防执行结果提醒"
+            }
+            nm.createNotificationChannel(guardChannel)
+            nm.createNotificationChannel(eventChannel)
+        }
+    }
+
+    private fun buildGuardNotification(settings: BleSettings): Notification {
+        val openIntent = Intent(this, MainActivity::class.java)
+        val pi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val desc = buildString {
+            append(settings.pairedDeviceName ?: "已配对车辆")
+            append(" · 阈值 ")
+            append(settings.rssiThresholdDbm)
+            append("dBm · 冷却 ")
+            append(settings.cooldownSeconds)
+            append("s")
+        }
+        return NotificationCompat.Builder(this, CHANNEL_GUARD)
+            .setSmallIcon(R.drawable.ic_launcher_lingdong)
+            .setContentTitle("铃动 · 蓝牙近场无感守护中")
+            .setContentText(desc)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(pi)
+            .build()
+    }
+
+    private fun postEventNotification(title: String, body: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val notif = NotificationCompat.Builder(this, CHANNEL_EVENT)
+            .setSmallIcon(R.drawable.ic_launcher_lingdong)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .build()
+        nm.notify(NOTIF_ID_EVENT, notif)
+    }
+
+    data class LiveBleProximityState(
+        val isMonitoring: Boolean = false,
+        val isNearVehicle: Boolean = false,
+        val lastRssiDbm: Int? = null
+    )
+
+    companion object {
+        private const val CHANNEL_GUARD = "lingdong_ble_guard"
+        private const val CHANNEL_EVENT = "lingdong_ble_events"
+        private const val NOTIF_ID_GUARD = 4101
+        private const val NOTIF_ID_EVENT = 4102
+        private const val REQUIRED_CONSECUTIVE_HITS = 2
+        private const val LEAVE_RSSI_HYSTERESIS_DBM = 12
+        private const val STATIONARY_MAX_DRIFT_METERS = 12.0
+        private const val WAKEUP_BURST_MS = 6000L
+
+        private val _liveProximity = MutableStateFlow(LiveBleProximityState())
+        val liveProximity: StateFlow<LiveBleProximityState> = _liveProximity.asStateFlow()
+
+        fun syncWithSettings(context: Context, settings: BleSettings) {
+            val appCtx = context.applicationContext
+            if (settings.requiresBackgroundGuard) {
+                val intent = Intent(appCtx, BleAutoControlService::class.java)
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        appCtx.startForegroundService(intent)
+                    } else {
+                        appCtx.startService(intent)
+                    }
+                }.onFailure { e ->
+                    DiagnosticLogger.log(DiagCategory.ERROR, "source=AUTO_BLE startService failed: ${e.javaClass.simpleName}")
+                }
+            } else {
+                stop(appCtx)
+            }
+        }
+
+        fun stop(context: Context) {
+            runCatching {
+                context.applicationContext.stopService(Intent(context.applicationContext, BleAutoControlService::class.java))
+            }
+        }
+    }
+}
