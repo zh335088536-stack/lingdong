@@ -503,11 +503,16 @@ fun DashboardScreen(
 
                         // 下半：双通道状态指示胶囊（● 蓝牙 | ● 云端）
                         val liveBle by com.personal.lingdong.service.BleAutoControlService.liveProximity.collectAsState()
-                        val isBleActuallyNear = bleSettings.enabled && liveBle.isNearVehicle
+                        val isBleConnectedOrNear = bleSettings.enabled && (liveBle.isGattConnected || liveBle.isNearVehicle)
                         DualChannelStatusPill(
-                            bleConnected = isBleActuallyNear,
+                            bleConnected = isBleConnectedOrNear,
                             bleLabel = when {
-                                isBleActuallyNear -> liveBle.lastRssiDbm?.let { "蓝牙 已近 (${it}dBm)" } ?: "蓝牙 已近"
+                                bleSettings.enabled && liveBle.isGattConnected && liveBle.isQgjAuthenticated ->
+                                    liveBle.lastRssiDbm?.let { "蓝牙 已连 (${it}dBm)" } ?: "蓝牙 已连"
+                                bleSettings.enabled && liveBle.isGattConnected ->
+                                    liveBle.lastRssiDbm?.let { "蓝牙 已连 (${it}dBm)" } ?: "蓝牙 已连"
+                                bleSettings.enabled && liveBle.isNearVehicle ->
+                                    liveBle.lastRssiDbm?.let { "蓝牙 已近 (${it}dBm)" } ?: "蓝牙 已近"
                                 bleSettings.enabled && liveBle.isMonitoring -> "蓝牙 未在附近"
                                 bleSettings.enabled && !bleSettings.pairedDeviceMac.isNullOrBlank() -> "蓝牙 待机中"
                                 bleSettings.enabled -> "蓝牙 待识别"

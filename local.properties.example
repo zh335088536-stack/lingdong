@@ -1,0 +1,10 @@
+# 复制本文件为 local.properties 并按需填写（local.properties 已被 .gitignore 忽略，切勿提交到仓库）
+
+# Android SDK 路径（Android Studio 通常会自动生成）
+# Windows 示例：sdk.dir=C\:\\Users\\YourName\\AppData\\Local\\Android\\Sdk
+# macOS 示例：sdk.dir=/Users/YourName/Library/Android/sdk
+sdk.dir=
+
+# 可选：高德地图 Android SDK Key（用于车辆定位地图与逆地理编码）
+# 也可留空，安装后在 App 内「我的 -> 地图设置」中动态加密配置
+AMAP_API_KEY=

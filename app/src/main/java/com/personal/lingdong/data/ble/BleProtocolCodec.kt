@@ -222,11 +222,13 @@ object BleProtocolCodec {
     }
 
     fun buildQgjLoginFrame(variant: QgjVariant, passwordDecimal: String, uidDecimal: String): ByteArray? {
-        val pwVal = passwordDecimal.trim().toLongOrNull()?.toInt() ?: return null
+        val cleanPw = passwordDecimal.trim()
+        val pwVal = (cleanPw.toLongOrNull() ?: cleanPw.toLongOrNull(16))?.toInt() ?: return null
         val payload = if (variant == QgjVariant.V1) {
             int32Be(pwVal)
         } else {
-            val uidVal = uidDecimal.trim().toLongOrNull()?.toInt() ?: return null
+            val cleanUid = uidDecimal.trim()
+            val uidVal = (cleanUid.toLongOrNull() ?: cleanUid.toLongOrNull(16))?.toInt() ?: return null
             int32Be(pwVal) + int32Be(uidVal)
         }
         val cmdId = if (variant == QgjVariant.V2) QGJ_CMD_V2_LOGIN else QGJ_CMD_V1_LOGIN

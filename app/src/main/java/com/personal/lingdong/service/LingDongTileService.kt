@@ -3,16 +3,19 @@ package com.personal.lingdong.service
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
+import com.personal.lingdong.LingDongApp
 import com.personal.lingdong.data.DiagCategory
 import com.personal.lingdong.data.DiagnosticLogger
 import com.personal.lingdong.data.SecureCredentialStore
 import com.personal.lingdong.data.model.VehicleCommand
-import com.personal.lingdong.data.mqtt.TailgMqttManager
+import com.personal.lingdong.data.mqtt.MqttConnectionState
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 下拉控制中心磁贴（TileService）：
@@ -53,28 +56,62 @@ class LingDongTileService : TileService() {
         DiagnosticLogger.log(DiagCategory.MQTT, "TileService quick action=${targetCmd.commandKey}")
 
         scope.launch(Dispatchers.IO) {
-            val tempMqtt = TailgMqttManager(applicationContext)
-            tempMqtt.connect(
-                host = store.mqHost,
-                port = store.mqPort,
-                username = store.mqUsername,
-                password = store.mqPassword,
-                imei = imei,
-                imeiGps = store.imeiGps,
-                uid = store.uid,
-                modelType = store.modelType
-            )
-            delay(1800L)
-            tempMqtt.sendCommand(targetCmd) { success, feedback ->
-                scope.launch {
-                    Toast.makeText(this@LingDongTileService, feedback, Toast.LENGTH_SHORT).show()
-                    if (success) {
+            val app = application as? LingDongApp ?: return@launch
+            val mqtt = app.mqttManager
+
+            // 优先尝试已连接的 BLE GATT 通道，不可用时回退全局唯一 MQTT 长连接
+            if (BleAutoControlService.isBleGattReady()) {
+                val bleRes = BleAutoControlService.sendCommandViaActiveBle(targetCmd)
+                if (bleRes?.success == true) {
+                    DiagnosticLogger.log(DiagCategory.BLE, "TileService executed channel=BLE cmd=${targetCmd.commandKey}")
+                    scope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@LingDongTileService, "${bleRes.detail} [BLE]", Toast.LENGTH_SHORT).show()
                         store.saveWidgetSnapshot(snapshot.copy(defenceStatus = targetCmd == VehicleCommand.LOCK))
+                        refreshTileVisual()
                     }
-                    refreshTileVisual()
-                    delay(800L)
-                    tempMqtt.disconnect()
+                    return@launch
                 }
+            }
+
+            if (mqtt.state.value.state != MqttConnectionState.CONNECTED) {
+                mqtt.connect(
+                    host = store.mqHost,
+                    port = store.mqPort,
+                    username = store.mqUsername,
+                    password = store.mqPassword,
+                    imei = imei,
+                    imeiGps = store.imeiGps,
+                    uid = store.uid,
+                    modelType = store.modelType
+                )
+                val connected = withTimeoutOrNull(6000L) {
+                    while (mqtt.state.value.state != MqttConnectionState.CONNECTED) {
+                        delay(150L)
+                    }
+                    true
+                } ?: false
+                if (!connected) {
+                    scope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@LingDongTileService, "实时通道未连通，请稍后重试 [MQTT]", Toast.LENGTH_SHORT).show()
+                        refreshTileVisual()
+                    }
+                    return@launch
+                }
+            }
+
+            val resultDeferred = CompletableDeferred<Pair<Boolean, String>>()
+            mqtt.sendCommand(targetCmd) { success, feedback ->
+                resultDeferred.complete(success to feedback)
+            }
+            val (success, feedback) = withTimeoutOrNull(3000L) { resultDeferred.await() }
+                ?: (false to "指令发送超时")
+            DiagnosticLogger.log(DiagCategory.MQTT, "TileService executed channel=MQTT cmd=${targetCmd.commandKey} ok=$success")
+            scope.launch(Dispatchers.Main) {
+                Toast.makeText(this@LingDongTileService, "$feedback [MQTT]", Toast.LENGTH_SHORT).show()
+                if (success) {
+                    store.saveWidgetSnapshot(snapshot.copy(defenceStatus = targetCmd == VehicleCommand.LOCK))
+                }
+                refreshTileVisual()
             }
         }
     }

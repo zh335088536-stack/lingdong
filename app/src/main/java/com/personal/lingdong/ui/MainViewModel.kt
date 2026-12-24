@@ -163,11 +163,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var pendingCommandForReceipt: VehicleCommand? = null
 
-    private val mqttManager = TailgMqttManager(
-        context = application.applicationContext,
-        onStatusMessage = { topic, payload -> handleMqttStatusPush(topic, payload) },
-        onFeedback = { msg -> showToast(msg) }
-    )
+    private val mqttManager: TailgMqttManager = app.mqttManager
     val mqttState: StateFlow<MqttChannelState> = mqttManager.state
 
     private val bleManager = BleProximityManager(app)
@@ -274,6 +270,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var toastJob: Job? = null
 
     init {
+        mqttManager.setListeners(
+            onStatusMessage = { topic, payload -> handleMqttStatusPush(topic, payload) },
+            onFeedback = { msg -> showToast(msg) }
+        )
         if (store.isLoggedIn()) {
             loadInitialAuthenticatedData()
             startAutoPolling()
@@ -691,59 +691,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun executeControlTile(tileKey: String, command: VehicleCommand) {
         if (_dashboardState.value.loadingTileKey != null) return
         _dashboardState.update { it.copy(loadingTileKey = tileKey, recentlyCompletedTileKey = null) }
-        pendingCommandForReceipt = command
 
-        mqttManager.sendCommand(command) { success, feedback ->
-            viewModelScope.launch {
-                val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
-                val entry = ControlLogEntry(
-                    timestamp = ts,
-                    commandLabel = command.label,
-                    commandKey = command.commandKey,
-                    success = success,
-                    feedback = feedback
-                )
-                val nextLogs = (listOf(entry) + store.loadControlLogs()).take(50)
-                store.saveControlLogs(nextLogs)
-                _profileState.update { it.copy(controlLogs = nextLogs) }
+        viewModelScope.launch {
+            // 1. 优先通过已连接且就绪的 BLE GATT 通道下发；写入成功直接完成，绝不无脑回退 MQTT
+            if (com.personal.lingdong.service.BleAutoControlService.isBleGattReady()) {
+                val bleRes = com.personal.lingdong.service.BleAutoControlService.sendCommandViaActiveBle(command)
+                if (bleRes?.success == true) {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "UI control executed channel=BLE cmd=${command.commandKey} ok=true"
+                    )
+                    val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+                    val entry = ControlLogEntry(
+                        timestamp = ts,
+                        commandLabel = command.label,
+                        commandKey = command.commandKey,
+                        success = true,
+                        feedback = "[BLE] ${bleRes.detail}"
+                    )
+                    val nextLogs = (listOf(entry) + store.loadControlLogs()).take(50)
+                    store.saveControlLogs(nextLogs)
+                    _profileState.update { it.copy(controlLogs = nextLogs) }
 
-                if (!success) {
-                    pendingCommandForReceipt = null
-                    delay(250L)
-                    _dashboardState.update { it.copy(loadingTileKey = null) }
-                    showToast(feedback)
-                    // 通道未连通时仍于 1.6s 后轻刷一次 carStatus 保持界面状态最新
-                    delay(1600L)
-                    refreshCarStatusOnly()
-                    return@launch
-                }
-
-                // 指令已通过 MQTT 发出：短暂停留加载态后切为完成反馈态
-                delay(320L)
-                _dashboardState.update {
-                    it.copy(loadingTileKey = null, recentlyCompletedTileKey = tileKey)
-                }
-                val isMqttOnline = mqttManager.state.value.state == MqttConnectionState.CONNECTED
-                showToast(
-                    if (isMqttOnline) "「${command.label}」已发送，等待车辆响应"
-                    else feedback
-                )
-
-                // 延迟 1.8s 自动同步一次 carStatus，确认真实状态回执（若 MQTT 尚未推送确认）
-                delay(1800L)
-                val stillWaiting = pendingCommandForReceipt == command
-                if (stillWaiting) {
-                    val refreshed = refreshCarStatusOnly()
-                    pendingCommandForReceipt = null
-                    if (refreshed != null) {
-                        val confirmedMsg = confirmMessageForCommand(command, refreshed)
-                        if (confirmedMsg != null) showToast(confirmedMsg)
+                    _dashboardState.update {
+                        it.copy(loadingTileKey = null, recentlyCompletedTileKey = tileKey)
                     }
+                    showToast("「${command.label}」已通过蓝牙执行 [BLE]")
+
+                    delay(1500L)
+                    refreshCarStatusOnly()
+                    delay(500L)
+                    if (_dashboardState.value.recentlyCompletedTileKey == tileKey) {
+                        _dashboardState.update { it.copy(recentlyCompletedTileKey = null) }
+                    }
+                    return@launch
+                } else {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "UI control BLE failed (${bleRes?.detail ?: "unavailable"}), falling back to MQTT cmd=${command.commandKey}"
+                    )
                 }
-                // 清除瞬时完成态高亮（主要用于寻车 / 开座桶）
-                delay(500L)
-                if (_dashboardState.value.recentlyCompletedTileKey == tileKey) {
-                    _dashboardState.update { it.copy(recentlyCompletedTileKey = null) }
+            }
+
+            // 2. BLE 不可用或写入失败时，回退全局共享 MQTT 通道
+            pendingCommandForReceipt = command
+            mqttManager.sendCommand(command) { success, feedback ->
+                viewModelScope.launch {
+                    DiagnosticLogger.log(
+                        DiagCategory.MQTT,
+                        "UI control executed channel=MQTT cmd=${command.commandKey} ok=$success"
+                    )
+                    val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+                    val entry = ControlLogEntry(
+                        timestamp = ts,
+                        commandLabel = command.label,
+                        commandKey = command.commandKey,
+                        success = success,
+                        feedback = "[MQTT] $feedback"
+                    )
+                    val nextLogs = (listOf(entry) + store.loadControlLogs()).take(50)
+                    store.saveControlLogs(nextLogs)
+                    _profileState.update { it.copy(controlLogs = nextLogs) }
+
+                    if (!success) {
+                        pendingCommandForReceipt = null
+                        delay(250L)
+                        _dashboardState.update { it.copy(loadingTileKey = null) }
+                        showToast("$feedback [MQTT]")
+                        // 通道未连通时仍于 1.6s 后轻刷一次 carStatus 保持界面状态最新
+                        delay(1600L)
+                        refreshCarStatusOnly()
+                        return@launch
+                    }
+
+                    // 指令已通过 MQTT 发出：短暂停留加载态后切为完成反馈态
+                    delay(320L)
+                    _dashboardState.update {
+                        it.copy(loadingTileKey = null, recentlyCompletedTileKey = tileKey)
+                    }
+                    val isMqttOnline = mqttManager.state.value.state == MqttConnectionState.CONNECTED
+                    showToast(
+                        if (isMqttOnline) "「${command.label}」已通过云端发送，等待车辆响应 [MQTT]"
+                        else "$feedback [MQTT]"
+                    )
+
+                    // 延迟 1.8s 自动同步一次 carStatus，确认真实状态回执（若 MQTT 尚未推送确认）
+                    delay(1800L)
+                    val stillWaiting = pendingCommandForReceipt == command
+                    if (stillWaiting) {
+                        val refreshed = refreshCarStatusOnly()
+                        pendingCommandForReceipt = null
+                        if (refreshed != null) {
+                            val confirmedMsg = confirmMessageForCommand(command, refreshed)
+                            if (confirmedMsg != null) showToast("$confirmedMsg [MQTT]")
+                        }
+                    }
+                    // 清除瞬时完成态高亮（主要用于寻车 / 开座桶）
+                    delay(500L)
+                    if (_dashboardState.value.recentlyCompletedTileKey == tileKey) {
+                        _dashboardState.update { it.copy(recentlyCompletedTileKey = null) }
+                    }
                 }
             }
         }
@@ -1261,9 +1308,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         DiagnosticLogger.log(DiagCategory.INFO, "Shortcut triggered cmd=${cmd.commandKey} channel=${channel.key}")
 
         if (channel == ShortcutChannel.BLE) {
-            val protocol = store.loadBleSettings().effectiveProtocol
-            BleProtocolCodec.buildCommandFrame(protocol, cmd)
-            showToast("蓝牙近场已构建「${cmd.label}」${protocol.label}指令帧")
+            viewModelScope.launch {
+                if (com.personal.lingdong.service.BleAutoControlService.isBleGattReady()) {
+                    val res = com.personal.lingdong.service.BleAutoControlService.sendCommandViaActiveBle(cmd)
+                    if (res?.success == true) {
+                        showToast("「${cmd.label}」已通过蓝牙执行 [BLE]")
+                        return@launch
+                    }
+                }
+                showToast("蓝牙未连接或写入失败，尝试云端回退 [MQTT]")
+                executeControlTile(cmd.commandKey, cmd)
+            }
             return
         }
 
@@ -1316,7 +1371,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pollingJob?.cancel()
         countdownJob?.cancel()
         bleManager.stopScan()
-        mqttManager.disconnect()
+        // 全局单例 MQTT 由 LingDongApp 持有，页面销毁/重建时不 force close 长连接，仅解绑 UI 回调
+        mqttManager.setListeners(onStatusMessage = { _, _ -> }, onFeedback = {})
     }
 }
 
