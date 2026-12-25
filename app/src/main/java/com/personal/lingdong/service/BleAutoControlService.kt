@@ -745,13 +745,21 @@ class BleAutoControlService : Service() {
                 cmdTag = "qgj_auth_${cand.strategyKey}"
             )
             val ackByte = BleProtocolCodec.formatQgjAckByte(ackFrame?.payload)
-            val authOk = writeOk &&
+            val ackStatusOk = writeOk &&
                 ackFrame != null &&
                 ackFrame.errorCode == null &&
                 BleProtocolCodec.isQgjStatusOk(ackFrame.payload)
+            // QGJ-V2 错误鉴权可能在回包后 1~8ms 内触发 status=19 主动踢断，等待 300ms 确认连接保持存活
+            val stayedConnected = if (ackStatusOk) {
+                delay(300L)
+                isGattConnected && activeGatt === gatt
+            } else {
+                isGattConnected && activeGatt === gatt
+            }
+            val authOk = ackStatusOk && stayedConnected
             DiagnosticLogger.log(
                 DiagCategory.BLE,
-                "source=AUTO_BLE qgj auth result variant=$variant attempt=${idx + 1}/${builtAttempts.size} strategy=${cand.strategyKey} pwSrc=${cand.pwSource} pwLen=${cand.password.length} uidSrc=${cand.uidSource} uidLen=${cand.uid.length} payloadLen=${loginFrame.size - 6} writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} ackByte=$ackByte errCode=${ackFrame?.errorCode ?: 0} authOk=$authOk"
+                "source=AUTO_BLE qgj auth result variant=$variant attempt=${idx + 1}/${builtAttempts.size} strategy=${cand.strategyKey} pwSrc=${cand.pwSource} pwLen=${cand.password.length} uidSrc=${cand.uidSource} uidLen=${cand.uid.length} payloadLen=${loginFrame.size - 6} writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} ackByte=$ackByte errCode=${ackFrame?.errorCode ?: 0} stayedConnected=$stayedConnected authOk=$authOk"
             )
             if (authOk) {
                 store.saveQgjAuthStrategyForCar(store.carId, cand.strategyKey)
@@ -763,8 +771,8 @@ class BleAutoControlService : Service() {
                 updateLiveGattState()
                 return true
             }
-            // 若写入失败或未收到车机回包，说明链路异常，不再继续重试其它候选
-            if (!writeOk || ackFrame == null) {
+            // 若写入失败、未收到回包或已被车机踢断，说明链路断开，不再继续重试其它候选
+            if (!writeOk || ackFrame == null || !stayedConnected) {
                 break
             }
         }

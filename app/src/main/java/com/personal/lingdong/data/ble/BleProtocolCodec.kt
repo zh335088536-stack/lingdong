@@ -323,19 +323,25 @@ object BleProtocolCodec {
         return QgjFrame(variant, cmdId, data.copyOfRange(6, data.size))
     }
 
-    fun isQgjStatusOk(payload: ByteArray): Boolean =
-        payload.isNotEmpty() && (payload[0].toInt() and 0xFF) == 1
+    /**
+     * 实车验证（QGJ-V2）：鉴权/控车成功返回 0x00 且保持长连接，失败返回 0x01 并触发 status=19 主动断连；
+     * 兼容部分旧固件以 0x01 表示成功且不断连的情况，由调用方结合 errCode==null 与 300ms 保活校验最终确认。
+     */
+    fun isQgjStatusOk(payload: ByteArray): Boolean {
+        if (payload.isEmpty()) return false
+        val code = payload[0].toInt() and 0xFF
+        return code == 0x00 || code == 0x01
+    }
 
     /**
      * 仅提取单字节回包状态码（脱敏日志用，绝不暴露任何密钥或原始鉴权帧）。
-     * 按 Kuyi/TL-key 协议：0x01 表示成功，0x00 表示失败/拒绝。
      */
     fun formatQgjAckByte(payload: ByteArray?): String {
         if (payload == null || payload.isEmpty()) return "none"
         val code = payload[0].toInt() and 0xFF
         val label = when (code) {
-            1 -> "OK"
-            0 -> "REJECTED"
+            0 -> "OK_V2_OR_ZERO"
+            1 -> "OK_LEGACY_OR_REJECT"
             else -> "CODE_$code"
         }
         return String.format(Locale.US, "0x%02X(%d:%s)", code, code, label)
