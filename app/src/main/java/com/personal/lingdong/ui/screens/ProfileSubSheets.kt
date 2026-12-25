@@ -32,6 +32,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.personal.lingdong.data.ble.EcuBleCodec
+import com.personal.lingdong.data.ble.EcuState
 import com.personal.lingdong.data.model.CachedVehicleProfile
 import com.personal.lingdong.data.model.CarSysSettings
 import com.personal.lingdong.data.model.FirmVersion
@@ -43,15 +45,24 @@ import com.personal.lingdong.ui.theme.LocalLingDongColors
 /**
  * ECU 设置与 OTA 云端状态子页（仅查询云端 ECU 参数、固件版本与 OTA 状态，不下载也不自行刷写固件）。
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun EcuOtaSheet(
     ecuSettings: CarSysSettings,
     firmVersion: FirmVersion?,
+    bleEcuState: EcuState? = null,
+    isEcuBusy: Boolean = false,
+    ecuFeedback: String? = null,
+    onReadBleEcu: () -> Unit = {},
+    onWriteBleEcu: (EcuState) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val colors = LocalLingDongColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = colors.accentGlow,
+        selectedLabelColor = colors.accentElectric
+    )
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -63,10 +74,132 @@ fun EcuOtaSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("ECU 与固件升级", style = LingDongType.ScreenTitle, color = colors.textPrimary)
+            Text("ECU 驾驶参数与固件", style = LingDongType.ScreenTitle, color = colors.textPrimary)
+
+            // 蓝牙直调 ECU（0000fcc0 -> fcc1 / fbb1）
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = colors.bgSurfaceElevated,
+                border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("蓝牙直调 ECU（0000fcc0）", style = LingDongType.CardTitle, color = colors.textPrimary)
+                            Text(
+                                text = bleEcuState?.let { "已连接通道 ${it.channel.name}，修改后立即写入车机" }
+                                    ?: "靠近车辆后点击读取，离线可调缓启动/巡航/防滑等",
+                                style = LingDongType.Caption,
+                                color = colors.textSecondary
+                            )
+                        }
+                        Button(
+                            onClick = onReadBleEcu,
+                            enabled = !isEcuBusy,
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentElectric,
+                                contentColor = colors.bgCanvas
+                            )
+                        ) {
+                            Text(if (isEcuBusy) "处理中..." else if (bleEcuState == null) "蓝牙读取" else "重新读取")
+                        }
+                    }
+
+                    if (!ecuFeedback.isNullOrBlank()) {
+                        Text(
+                            text = ecuFeedback,
+                            style = LingDongType.Caption,
+                            color = colors.accentElectric
+                        )
+                    }
+
+                    if (bleEcuState != null) {
+                        HorizontalDivider(color = colors.borderSubtle)
+
+                        // 单开关项（仅展示该车 ECU 能力位支持的项）
+                        val supportedToggles = EcuBleCodec.TOGGLE_SPECS.filter { spec ->
+                            EcuBleCodec.supports(bleEcuState.channel, spec.type) &&
+                                bleEcuState.abilities.supports(spec.type) == true
+                        }
+                        if (supportedToggles.isEmpty()) {
+                            Text(
+                                text = "当前 ECU 未上报可调单开关能力位",
+                                style = LingDongType.Caption,
+                                color = colors.textTertiary
+                            )
+                        } else {
+                            supportedToggles.forEach { spec ->
+                                val checked = bleEcuState.flag(spec.type) == true
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(spec.title, style = LingDongType.Body, color = colors.textPrimary)
+                                        Text(spec.subtitle, style = LingDongType.Caption, color = colors.textTertiary)
+                                    }
+                                    androidx.compose.material3.Switch(
+                                        checked = checked,
+                                        enabled = !isEcuBusy,
+                                        onCheckedChange = { next ->
+                                            val updated = EcuBleCodec.setFlag(bleEcuState, spec.type, next)
+                                            onWriteBleEcu(updated)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        // 多档位项：能量回收（ER）
+                        if (bleEcuState.abilities.er == true) {
+                            val currentEr = bleEcuState.bits(EcuBleCodec.TYPE_ER)
+                            Text("能量回收强度", style = LingDongType.Caption, color = colors.textSecondary)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("00" to "关闭", "01" to "低", "10" to "中", "11" to "高").forEach { (bits, label) ->
+                                    FilterChip(
+                                        selected = currentEr == bits,
+                                        enabled = !isEcuBusy,
+                                        onClick = { onWriteBleEcu(EcuBleCodec.setBits(bleEcuState, EcuBleCodec.TYPE_ER, bits)) },
+                                        label = { Text(label) },
+                                        colors = chipColors
+                                    )
+                                }
+                            }
+                        }
+
+                        // 多档位项：陡坡缓降（HDC）
+                        if (bleEcuState.abilities.hdc == true) {
+                            val currentHdc = bleEcuState.bits(EcuBleCodec.TYPE_HDC)
+                            Text("陡坡缓降等级", style = LingDongType.Caption, color = colors.textSecondary)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("00" to "关闭", "01" to "弱", "10" to "中", "11" to "强").forEach { (bits, label) ->
+                                    FilterChip(
+                                        selected = currentHdc == bits,
+                                        enabled = !isEcuBusy,
+                                        onClick = { onWriteBleEcu(EcuBleCodec.setBits(bleEcuState, EcuBleCodec.TYPE_HDC, bits)) },
+                                        label = { Text(label) },
+                                        colors = chipColors
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
@@ -103,18 +236,12 @@ fun EcuOtaSheet(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("ECU 系统参数（云端只读）", style = LingDongType.CardTitle, color = colors.textPrimary)
+                    Text("云端系统参数（只读）", style = LingDongType.CardTitle, color = colors.textPrimary)
                     InfoPairRow("静音模式", if (ecuSettings.muteMode) "开启" else "关闭")
                     InfoPairRow("自动落锁", if (ecuSettings.autoLock) "开启" else "关闭")
                     InfoPairRow("震动灵敏度", "档位 ${ecuSettings.vibrationSensitivity}")
                 }
             }
-
-            Text(
-                text = "注：固件升级由车辆中控/ECU 自行完成，本应用仅查询官方云端状态，不执行本地下载或刷写。",
-                style = LingDongType.Caption,
-                color = colors.textTertiary
-            )
 
             Spacer(modifier = Modifier.height(14.dp))
         }

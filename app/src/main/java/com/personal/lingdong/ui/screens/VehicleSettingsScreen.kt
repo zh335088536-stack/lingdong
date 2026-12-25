@@ -74,7 +74,9 @@ fun VehicleSettingsScreen(
     onUpdateBleSettings: (BleSettings) -> Unit,
     onStartBleScan: () -> Unit,
     onStopBleScan: () -> Unit,
-    onPairBleDevice: (BleScannedDevice) -> Unit
+    onPairBleDevice: (BleScannedDevice) -> Unit,
+    onReadBleEcu: () -> Unit = {},
+    onWriteBleEcu: (com.personal.lingdong.data.ble.EcuState) -> Unit = {}
 ) {
     val colors = LocalLingDongColors.current
     var showBatterySheet by remember { mutableStateOf(false) }
@@ -136,6 +138,11 @@ fun VehicleSettingsScreen(
         EcuOtaSheet(
             firmVersion = state.firmVersion,
             ecuSettings = state.ecuSettings,
+            bleEcuState = state.bleEcuState,
+            isEcuBusy = state.isEcuBusy,
+            ecuFeedback = state.ecuFeedback,
+            onReadBleEcu = onReadBleEcu,
+            onWriteBleEcu = onWriteBleEcu,
             onDismiss = { showEcuOtaSheet = false }
         )
     }

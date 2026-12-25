@@ -3,6 +3,7 @@ package com.personal.lingdong.ui.screens
 import android.Manifest
 import android.net.Uri
 import android.os.Build
+import kotlinx.coroutines.launch
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -123,6 +124,8 @@ fun ProfileScreen(
     onStartBleScan: () -> Unit,
     onStopBleScan: () -> Unit,
     onPairBleDevice: (BleScannedDevice) -> Unit,
+    onReadBleEcu: () -> Unit = {},
+    onWriteBleEcu: (com.personal.lingdong.data.ble.EcuState) -> Unit = {},
     onConnectMqtt: () -> Unit,
     onDisconnectMqtt: () -> Unit,
     onToggleVerboseLogging: (Boolean) -> Unit,
@@ -206,6 +209,11 @@ fun ProfileScreen(
         EcuOtaSheet(
             ecuSettings = state.ecuSettings,
             firmVersion = state.firmVersion,
+            bleEcuState = state.bleEcuState,
+            isEcuBusy = state.isEcuBusy,
+            ecuFeedback = state.ecuFeedback,
+            onReadBleEcu = onReadBleEcu,
+            onWriteBleEcu = onWriteBleEcu,
             onDismiss = { showEcuOtaSheet = false }
         )
     }
@@ -582,6 +590,98 @@ fun ProfileScreen(
                             )
                         }
                     }
+
+                    HorizontalDivider(color = colors.borderSubtle, modifier = Modifier.padding(horizontal = 18.dp))
+
+                    // 应用内一键检查 GitHub Releases 最新正式版
+                    val updateScope = androidx.compose.runtime.rememberCoroutineScope()
+                    val updateContext = androidx.compose.ui.platform.LocalContext.current
+                    var checkingUpdate by remember { mutableStateOf(false) }
+                    var latestRelease by remember { mutableStateOf<com.personal.lingdong.data.network.AppReleaseInfo?>(null) }
+                    var updateCheckNote by remember { mutableStateOf<String?>(null) }
+
+                    if (latestRelease != null) {
+                        val rel = latestRelease!!
+                        AlertDialog(
+                            onDismissRequest = { latestRelease = null },
+                            containerColor = colors.bgSurface,
+                            titleContentColor = colors.textPrimary,
+                            textContentColor = colors.textSecondary,
+                            title = {
+                                Text(if (rel.hasUpdate) "发现新版本 ${rel.tagName}" else "当前已是最新版本")
+                            },
+                            text = {
+                                Column(
+                                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "当前版本：v${com.personal.lingdong.BuildConfig.VERSION_NAME} · 最新版本：${rel.tagName}",
+                                        style = LingDongType.Caption,
+                                        color = colors.accentElectric
+                                    )
+                                    if (rel.releaseNotes.isNotBlank()) {
+                                        Text(
+                                            text = rel.releaseNotes.take(600),
+                                            style = LingDongType.Caption,
+                                            color = colors.textSecondary
+                                        )
+                                    }
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        val targetUrl = rel.apkDownloadUrl ?: rel.htmlUrl
+                                        runCatching {
+                                            updateContext.startActivity(
+                                                android.content.Intent(
+                                                    android.content.Intent.ACTION_VIEW,
+                                                    Uri.parse(targetUrl)
+                                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            )
+                                        }
+                                        latestRelease = null
+                                    }
+                                ) {
+                                    Text(
+                                        if (rel.hasUpdate) "下载新版 APK" else "查看 Release",
+                                        color = colors.accentElectric
+                                    )
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { latestRelease = null }) {
+                                    Text("关闭", color = colors.textSecondary)
+                                }
+                            }
+                        )
+                    }
+
+                    ProfileNavRow(
+                        title = "检查更新（v${com.personal.lingdong.BuildConfig.VERSION_NAME}）",
+                        trailing = when {
+                            checkingUpdate -> "检查中..."
+                            !updateCheckNote.isNullOrBlank() -> updateCheckNote!!
+                            else -> "GitHub Releases"
+                        },
+                        onClick = {
+                            if (!checkingUpdate) {
+                                checkingUpdate = true
+                                updateCheckNote = null
+                                updateScope.launch {
+                                    val res = com.personal.lingdong.data.network.AppUpdateChecker.checkLatestRelease()
+                                    checkingUpdate = false
+                                    res.onSuccess { info ->
+                                        latestRelease = info
+                                        updateCheckNote = if (info.hasUpdate) "有新版 ${info.tagName}" else "已是最新"
+                                    }.onFailure { err ->
+                                        updateCheckNote = err.message ?: "检查失败"
+                                    }
+                                }
+                            }
+                        }
+                    )
 
                     HorizontalDivider(color = colors.borderSubtle, modifier = Modifier.padding(horizontal = 18.dp))
 

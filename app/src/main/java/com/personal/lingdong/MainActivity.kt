@@ -205,7 +205,9 @@ private fun LingDongRoot(
                             onUpdateBleSettings = viewModel::updateBleSettings,
                             onStartBleScan = viewModel::startBleScan,
                             onStopBleScan = viewModel::stopBleScan,
-                            onPairBleDevice = viewModel::pairBleDevice
+                            onPairBleDevice = viewModel::pairBleDevice,
+                            onReadBleEcu = viewModel::readBleEcuState,
+                            onWriteBleEcu = viewModel::writeBleEcuState
                         )
                     }
                     DashboardSubPage.None -> {
@@ -256,6 +258,8 @@ private fun LingDongRoot(
                                     onStartBleScan = viewModel::startBleScan,
                                     onStopBleScan = viewModel::stopBleScan,
                                     onPairBleDevice = viewModel::pairBleDevice,
+                                    onReadBleEcu = viewModel::readBleEcuState,
+                                    onWriteBleEcu = viewModel::writeBleEcuState,
                                     onConnectMqtt = { viewModel.connectMqtt(userInitiated = true) },
                                     onDisconnectMqtt = viewModel::disconnectMqtt,
                                     onToggleVerboseLogging = viewModel::setVerboseLogging,

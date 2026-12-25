@@ -10,8 +10,13 @@ import android.graphics.Color
 import android.widget.RemoteViews
 import com.personal.lingdong.MainActivity
 import com.personal.lingdong.R
+import com.personal.lingdong.ShortcutExecActivity
 import com.personal.lingdong.data.SecureCredentialStore
+import com.personal.lingdong.data.ShortcutHelper
 import com.personal.lingdong.data.model.ApiResult
+import com.personal.lingdong.data.model.ControlChannelMode
+import com.personal.lingdong.data.model.ShortcutChannel
+import com.personal.lingdong.data.model.VehicleCommand
 import com.personal.lingdong.data.model.WidgetSnapshot
 import com.personal.lingdong.data.network.TailgApiClient
 import kotlinx.coroutines.CoroutineScope
@@ -65,15 +70,21 @@ object VehicleWidgetUpdater {
                 val api = TailgApiClient(store)
                 val now = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
                 val next = when (val res = api.getCarStatus()) {
-                    is ApiResult.Success -> WidgetSnapshot(
-                        vehicleName = res.data.carName.ifBlank { store.carName ?: "我的台铃电动车" },
-                        soc = res.data.soc,
-                        estimateRange = res.data.estimateRange,
-                        online = res.data.online,
-                        defenceStatus = res.data.defenceStatus,
-                        updatedAtText = now,
-                        isLoggedIn = true
-                    )
+                    is ApiResult.Success -> {
+                        val alias = store.loadCustomCarAlias(res.data.carId)
+                        val accentHex = String.format(Locale.US, "#%06X", (store.accentPreset.darkHex and 0xFFFFFF))
+                        WidgetSnapshot(
+                            vehicleName = alias
+                                ?: res.data.carName.ifBlank { store.carName ?: "我的台铃电动车" },
+                            soc = res.data.soc,
+                            estimateRange = res.data.estimateRange,
+                            online = res.data.online,
+                            defenceStatus = res.data.defenceStatus,
+                            updatedAtText = now,
+                            isLoggedIn = true,
+                            accentHex = accentHex
+                        )
+                    }
                     is ApiResult.AuthExpired -> current.copy(
                         isLoggedIn = false,
                         updatedAtText = "会话已过期"
@@ -154,8 +165,35 @@ object VehicleWidgetUpdater {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         views.setOnClickPendingIntent(R.id.widget_root, openAppPi)
-        views.setOnClickPendingIntent(R.id.widget_quick_find, openAppPi)
-        views.setOnClickPendingIntent(R.id.widget_quick_seat, openAppPi)
+
+        // 小组件「寻车」「开座桶」直接走透明静默执行器 ShortcutExecActivity，不弹进主界面
+        val store = SecureCredentialStore(context)
+        val activeCarId = store.carId.orEmpty()
+        val channelMode = store.loadControlChannelModeForCar(activeCarId)
+        val preferChannel = if (channelMode == ControlChannelMode.MQTT_ONLY && store.currentCarSupportsCloudMqtt()) {
+            ShortcutChannel.CLOUD
+        } else {
+            ShortcutChannel.BLE
+        }
+
+        fun silentActionPi(reqCodeOffset: Int, cmd: VehicleCommand): PendingIntent {
+            val intent = Intent(context, ShortcutExecActivity::class.java).apply {
+                action = ShortcutHelper.ACTION_EXEC_SHORTCUT
+                putExtra(ShortcutHelper.EXTRA_CAR_ID, activeCarId)
+                putExtra(ShortcutHelper.EXTRA_CAR_LABEL, "${cmd.label}·${snapshot.vehicleName.take(4)}")
+                putExtra(ShortcutHelper.EXTRA_COMMAND_KEY, cmd.commandKey)
+                putExtra(ShortcutHelper.EXTRA_CHANNEL_KEY, preferChannel.key)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
+            }
+            return PendingIntent.getActivity(
+                context,
+                widgetId * 10 + reqCodeOffset,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        }
+        views.setOnClickPendingIntent(R.id.widget_quick_find, silentActionPi(1, VehicleCommand.SEARCH))
+        views.setOnClickPendingIntent(R.id.widget_quick_seat, silentActionPi(2, VehicleCommand.OPEN_CUSHION))
 
         manager.updateAppWidget(widgetId, views)
     }

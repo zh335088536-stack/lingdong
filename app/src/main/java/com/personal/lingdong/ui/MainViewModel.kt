@@ -16,6 +16,8 @@ import com.personal.lingdong.data.ble.BleProtocolCodec
 import com.personal.lingdong.data.ble.BleProximityManager
 import com.personal.lingdong.data.ble.BleScanUiState
 import com.personal.lingdong.data.ble.BleScannedDevice
+import com.personal.lingdong.data.ble.EcuBleController
+import com.personal.lingdong.data.ble.EcuState
 import com.personal.lingdong.data.model.AccentPreset
 import com.personal.lingdong.data.model.ApiResult
 import com.personal.lingdong.data.model.BatteryInfo
@@ -153,6 +155,9 @@ data class ProfileUiState(
     val toastMessage: String? = null,
     val cachedVehicles: List<CachedVehicleProfile> = emptyList(),
     val ecuSettings: CarSysSettings = CarSysSettings(),
+    val bleEcuState: EcuState? = null,
+    val isEcuBusy: Boolean = false,
+    val ecuFeedback: String? = null,
     val currentLat: Double? = null,
     val currentLng: Double? = null
 )
@@ -1165,6 +1170,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val targetMac = _profileState.value.bleSettings.pairedDeviceMac
             ?: _dashboardState.value.carStatus?.bleMac
         bleManager.startScan(targetMac = targetMac)
+    }
+
+    fun readBleEcuState() {
+        val activeCarId = _dashboardState.value.activeCar?.carId ?: store.carId.orEmpty()
+        val mac = com.personal.lingdong.data.model.normalizeBleMac(
+            _profileState.value.bleSettings.pairedDeviceMac
+                ?: _dashboardState.value.carStatus?.bleMac
+                ?: store.findCachedVehicle(activeCarId)?.bleMac
+        )
+        if (mac.isNullOrBlank()) {
+            _profileState.update { it.copy(ecuFeedback = "未获取到当前车辆蓝牙 MAC，请先配对或刷新车况") }
+            return
+        }
+        if (_profileState.value.isEcuBusy) return
+        _profileState.update { it.copy(isEcuBusy = true, ecuFeedback = "正在通过蓝牙读取 ECU 驾驶参数...") }
+        viewModelScope.launch {
+            val res = EcuBleController.readEcu(app, activeCarId, mac)
+            res.onSuccess { state ->
+                _profileState.update {
+                    it.copy(
+                        isEcuBusy = false,
+                        bleEcuState = state,
+                        ecuFeedback = "已通过蓝牙读取 ECU 参数（通道 ${state.channel.name}）"
+                    )
+                }
+            }.onFailure { err ->
+                _profileState.update {
+                    it.copy(
+                        isEcuBusy = false,
+                        ecuFeedback = err.message ?: "读取 ECU 参数失败"
+                    )
+                }
+            }
+        }
+    }
+
+    fun writeBleEcuState(nextState: EcuState) {
+        val activeCarId = _dashboardState.value.activeCar?.carId ?: store.carId.orEmpty()
+        val mac = com.personal.lingdong.data.model.normalizeBleMac(
+            _profileState.value.bleSettings.pairedDeviceMac
+                ?: _dashboardState.value.carStatus?.bleMac
+                ?: store.findCachedVehicle(activeCarId)?.bleMac
+        )
+        if (mac.isNullOrBlank()) {
+            _profileState.update { it.copy(ecuFeedback = "未获取到当前车辆蓝牙 MAC") }
+            return
+        }
+        if (_profileState.value.isEcuBusy) return
+        _profileState.update { it.copy(isEcuBusy = true, ecuFeedback = "正在写入 ECU 参数到车机...") }
+        viewModelScope.launch {
+            val res = EcuBleController.writeEcu(app, activeCarId, mac, nextState)
+            res.onSuccess {
+                _profileState.update {
+                    it.copy(
+                        isEcuBusy = false,
+                        bleEcuState = nextState,
+                        ecuFeedback = "ECU 参数已通过蓝牙写入车机"
+                    )
+                }
+                showToast("ECU 参数已写入车机 [BLE]")
+            }.onFailure { err ->
+                _profileState.update {
+                    it.copy(
+                        isEcuBusy = false,
+                        ecuFeedback = err.message ?: "ECU 参数写入失败"
+                    )
+                }
+            }
+        }
     }
 
     fun stopBleScan() = bleManager.stopScan()

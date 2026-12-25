@@ -241,7 +241,7 @@ class ShortcutExecActivity : Activity() {
             vibrateFeedback(app, mqttOk)
         }
 
-        private suspend fun executeBleForTargetCar(
+        internal suspend fun executeBleForTargetCar(
             app: LingDongApp,
             carId: String,
             targetMac: String?,

@@ -4,10 +4,13 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import com.personal.lingdong.LingDongApp
+import com.personal.lingdong.ShortcutExecActivity
 import com.personal.lingdong.data.DiagCategory
 import com.personal.lingdong.data.DiagnosticLogger
 import com.personal.lingdong.data.SecureCredentialStore
+import com.personal.lingdong.data.model.ControlChannelMode
 import com.personal.lingdong.data.model.VehicleCommand
+import com.personal.lingdong.data.model.normalizeBleMac
 import com.personal.lingdong.data.mqtt.MqttConnectionState
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -19,7 +22,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * 下拉控制中心磁贴（TileService）：
- * 支持不打开 App 一键切换「解锁 / 设防」并反馈结果。
+ * - 支持不打开 App 一键切换「解锁 / 设防」；
+ * - 严格遵守当前车辆的通道模式（纯蓝牙 / 纯云端 / 自动蓝牙优先）与云端能力校验；
+ * - 支持复用常驻 GATT 或发起后台短连蓝牙直控。
  */
 class LingDongTileService : TileService() {
 
@@ -46,23 +51,25 @@ class LingDongTileService : TileService() {
             updateTile()
         }
 
-        val imei = store.imei
-        if (imei.isNullOrBlank()) {
-            Toast.makeText(this, "未获取到车辆 IMEI，请先刷新车况", Toast.LENGTH_SHORT).show()
-            refreshTileVisual()
-            return
-        }
+        val activeCarId = store.carId.orEmpty()
+        val channelMode = store.loadControlChannelModeForCar(activeCarId)
+        val carSupportsMqtt = store.currentCarSupportsCloudMqtt()
+        val targetMac = normalizeBleMac(store.findCachedVehicle(activeCarId)?.bleMac)
+            ?: normalizeBleMac(store.loadBleSettings().pairedDeviceMac)
 
-        DiagnosticLogger.log(DiagCategory.MQTT, "TileService quick action=${targetCmd.commandKey}")
+        DiagnosticLogger.log(
+            DiagCategory.INFO,
+            "TileService quick action=${targetCmd.commandKey} mode=${channelMode.key} hasMac=${targetMac != null} carSupportsMqtt=$carSupportsMqtt"
+        )
 
         scope.launch(Dispatchers.IO) {
             val app = application as? LingDongApp ?: return@launch
-            val mqtt = app.mqttManager
 
-            // 优先尝试已连接的 BLE GATT 通道，不可用时回退全局唯一 MQTT 长连接
-            if (BleAutoControlService.isBleGattReady()) {
-                val bleRes = BleAutoControlService.sendCommandViaActiveBle(targetCmd)
-                if (bleRes?.success == true) {
+            // 1. 纯蓝牙或自动（蓝牙优先）模式：优先通过蓝牙直控（复用已连 GATT 或短连一次）
+            var bleFailureDetail: String? = null
+            if (channelMode != ControlChannelMode.MQTT_ONLY) {
+                val bleRes = ShortcutExecActivity.executeBleForTargetCar(app, activeCarId, targetMac, targetCmd)
+                if (bleRes.success) {
                     DiagnosticLogger.log(DiagCategory.BLE, "TileService executed channel=BLE cmd=${targetCmd.commandKey}")
                     scope.launch(Dispatchers.Main) {
                         Toast.makeText(this@LingDongTileService, "${bleRes.detail} [BLE]", Toast.LENGTH_SHORT).show()
@@ -70,9 +77,46 @@ class LingDongTileService : TileService() {
                         refreshTileVisual()
                     }
                     return@launch
+                } else {
+                    bleFailureDetail = bleRes.detail
                 }
+
+                if (channelMode == ControlChannelMode.BLE_ONLY || !carSupportsMqtt) {
+                    val msg = if (channelMode == ControlChannelMode.BLE_ONLY) {
+                        "蓝牙失败：$bleFailureDetail [BLE]"
+                    } else {
+                        "蓝牙失败（$bleFailureDetail），且当前车辆不支持云端"
+                    }
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "TileService BLE failed ($bleFailureDetail), MQTT blocked mode=${channelMode.key} carSupportsMqtt=$carSupportsMqtt"
+                    )
+                    scope.launch(Dispatchers.Main) {
+                        Toast.makeText(this@LingDongTileService, msg, Toast.LENGTH_SHORT).show()
+                        refreshTileVisual()
+                    }
+                    return@launch
+                }
+            } else if (!carSupportsMqtt) {
+                scope.launch(Dispatchers.Main) {
+                    Toast.makeText(this@LingDongTileService, "当前车辆不支持云端通道", Toast.LENGTH_SHORT).show()
+                    refreshTileVisual()
+                }
+                return@launch
             }
 
+            // 2. 纯云端或自动模式下车辆支持云端时，走全局共享 MQTT 通道
+            val imei = store.imei
+            val imeiGps = store.imeiGps
+            if (imei.isNullOrBlank() && imeiGps.isNullOrBlank()) {
+                scope.launch(Dispatchers.Main) {
+                    Toast.makeText(this@LingDongTileService, "未获取到车辆 IMEI，请先刷新车况", Toast.LENGTH_SHORT).show()
+                    refreshTileVisual()
+                }
+                return@launch
+            }
+
+            val mqtt = app.mqttManager
             if (mqtt.state.value.state != MqttConnectionState.CONNECTED) {
                 mqtt.connect(
                     host = store.mqHost,
@@ -80,7 +124,7 @@ class LingDongTileService : TileService() {
                     username = store.mqUsername,
                     password = store.mqPassword,
                     imei = imei,
-                    imeiGps = store.imeiGps,
+                    imeiGps = imeiGps,
                     uid = store.uid,
                     modelType = store.modelType
                 )
