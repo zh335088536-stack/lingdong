@@ -38,8 +38,13 @@ android {
         applicationId = "com.personal.lingdong"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.2.1"
+        versionCode = 5
+        versionName = "1.2.2"
+
+        ndk {
+            // 仅保留主流 64 位 ARM 架构，剔除高德地图 x86/x86_64/armeabi-v7a 冗余 so，显著减小安装包体积
+            abiFilters += "arm64-v8a"
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

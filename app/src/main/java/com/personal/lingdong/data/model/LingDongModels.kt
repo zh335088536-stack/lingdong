@@ -350,6 +350,7 @@ enum class ShortcutChannel(val key: String, val label: String) {
 data class CachedVehicleProfile(
     val carId: String,
     val carName: String = "我的台铃电动车",
+    val customAlias: String? = null,
     val frame: String = "",
     val imei: String = "",
     val imeiGps: String? = null,
@@ -384,12 +385,15 @@ data class CachedVehicleProfile(
             .ifBlank { bleMac.orEmpty().filter { it.isLetterOrDigit() }.takeLast(4).uppercase() }
             .ifBlank { carId.takeLast(4) }
 
-    /** 桌面图标右下角 2 字符小角标 */
+    /** 桌面图标右下角 2 字符小角标（有自定义备注优先取备注首字，否则取车架号后 2 位） */
     val iconBadge: String
-        get() = shortSuffix.takeLast(2).ifBlank { carId.takeLast(2) }
+        get() = customAlias?.trim()?.takeIf { it.isNotBlank() }?.take(2)
+            ?: shortSuffix.takeLast(2).ifBlank { carId.takeLast(2) }
 
     /** 供列表/快捷方式选择展示的清晰区分名称 */
     fun disambiguatedLabel(duplicateName: Boolean): String {
+        val alias = customAlias?.trim()?.takeIf { it.isNotBlank() }
+        if (alias != null) return alias
         val base = carName.ifBlank { "台铃电动车" }
         val suffix = shortSuffix
         return if (duplicateName && suffix.isNotBlank()) "$base · $suffix" else base

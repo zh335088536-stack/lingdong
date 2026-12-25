@@ -88,6 +88,7 @@ data class DashboardUiState(
     val isRefreshing: Boolean = false,
     val cars: List<UserCar> = emptyList(),
     val activeCar: UserCar? = null,
+    val customCarAliases: Map<String, String> = emptyMap(),
     val carStatus: CarStatus? = null,
     val batteryInfo: BatteryInfo? = null,
     val simDetail: SimDetail? = null,
@@ -211,6 +212,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _dashboardState = MutableStateFlow(
         DashboardUiState(
             carStatus = initialOfflineCar,
+            customCarAliases = store.loadAllCustomCarAliases(),
             manualTotalMileageKm = store.manualTotalMileageKm,
             officialCarPhotoUrl = store.carPhotoUrl ?: initialOfflineCar?.carPhoto,
             localVehiclePhoto = VehiclePhotoManager.loadSavedBitmap(app),
@@ -695,8 +697,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncWidgetSnapshot(status: CarStatus?, updatedAt: String) {
         val accentHex = String.format(Locale.US, "#%06X", (store.accentPreset.darkHex and 0xFFFFFF))
+        val activeCarId = status?.carId?.takeIf { it.isNotBlank() } ?: _dashboardState.value.activeCar?.carId ?: store.carId
+        val customAlias = store.loadCustomCarAlias(activeCarId)
         val snapshot = WidgetSnapshot(
-            vehicleName = status?.carName
+            vehicleName = customAlias
+                ?: status?.carName
                 ?: _dashboardState.value.activeCar?.displayName
                 ?: store.carName
                 ?: "我的台铃电动车",
@@ -963,6 +968,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             VehicleCommand.SEARCH -> "寻车指令已发送"
             VehicleCommand.OPEN_CUSHION -> "开座桶指令已发送"
         }
+    }
+
+    fun saveCustomCarAlias(carId: String, alias: String?) {
+        if (carId.isBlank()) return
+        store.saveCustomCarAlias(carId, alias)
+        val allAliases = store.loadAllCustomCarAliases()
+        _dashboardState.update { it.copy(customCarAliases = allAliases) }
+        _profileState.update { it.copy(cachedVehicles = store.loadCachedVehicles()) }
+        syncWidgetSnapshot(_dashboardState.value.carStatus, _dashboardState.value.lastUpdatedText)
+        val clean = alias?.trim()?.takeIf { it.isNotBlank() }
+        showToast(if (clean != null) "已将车辆备注为「$clean」" else "已恢复车辆默认名称")
     }
 
     fun selectActiveCar(car: UserCar) {
@@ -1423,20 +1439,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         channel: ShortcutChannel
     ) {
         val profile = store.findCachedVehicle(carId)
+        val alias = store.loadCustomCarAlias(carId)
         val isCustom = carName.startsWith(CUSTOM_SHORTCUT_LABEL_PREFIX)
         val customLabel = if (isCustom) {
             carName.removePrefix(CUSTOM_SHORTCUT_LABEL_PREFIX).trim()
         } else {
-            ShortcutHelper.buildDefaultLabel(command, profile?.shortSuffix, carName)
+            ShortcutHelper.buildDefaultLabel(command, alias ?: profile?.shortSuffix, carName)
         }
         val (_, feedback) = ShortcutHelper.pinVehicleShortcut(
             context = app,
             carId = carId,
-            carName = profile?.carName ?: carName,
+            carName = alias ?: profile?.carName ?: carName,
             command = command,
             channel = channel,
             customLabel = customLabel,
-            badgeText = profile?.iconBadge
+            badgeText = alias?.take(2) ?: profile?.iconBadge
         )
         showToast(feedback)
     }

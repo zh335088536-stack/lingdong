@@ -297,6 +297,38 @@ class SecureCredentialStore(context: Context) {
         }
     }
 
+    fun saveCustomCarAlias(targetCarId: String?, alias: String?) {
+        val cid = targetCarId?.trim()?.takeIf { it.isNotBlank() } ?: return
+        val clean = alias?.trim()?.take(12)?.takeIf { it.isNotBlank() }
+        val key = "${KEY_CUSTOM_CAR_ALIAS_PREFIX}$cid"
+        prefs.edit().apply {
+            if (clean == null) remove(key) else putString(key, clean)
+        }.apply()
+
+        val list = loadCachedVehicles().toMutableList()
+        val idx = list.indexOfFirst { it.carId == cid }
+        if (idx >= 0) {
+            list[idx] = list[idx].copy(customAlias = clean)
+            prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
+        }
+    }
+
+    fun loadCustomCarAlias(targetCarId: String?): String? {
+        val cid = targetCarId?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return prefs.getString("${KEY_CUSTOM_CAR_ALIAS_PREFIX}$cid", null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun loadAllCustomCarAliases(): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        prefs.all.forEach { (k, v) ->
+            if (k.startsWith(KEY_CUSTOM_CAR_ALIAS_PREFIX) && v is String && v.isNotBlank()) {
+                val cid = k.removePrefix(KEY_CUSTOM_CAR_ALIAS_PREFIX)
+                if (cid.isNotBlank()) result[cid] = v
+            }
+        }
+        return result
+    }
+
     fun currentCarSupportsCloudMqtt(): Boolean =
         !mqHost.isNullOrBlank() && (mqPort ?: 0) > 0 && !mqUsername.isNullOrBlank()
 
@@ -384,6 +416,7 @@ class SecureCredentialStore(context: Context) {
             val prev = list[idx]
             list[idx] = prev.copy(
                 carName = profile.carName.ifBlank { prev.carName },
+                customAlias = profile.customAlias ?: prev.customAlias ?: loadCustomCarAlias(profile.carId),
                 frame = profile.frame.ifBlank { prev.frame },
                 imei = profile.imei.ifBlank { prev.imei },
                 imeiGps = profile.imeiGps ?: prev.imeiGps,
@@ -933,6 +966,7 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_CAR_USER_ID = "vehicle_car_user_id"
         private const val KEY_QGJ_AUTH_STRATEGY_PREFIX = "qgj_auth_strategy_car_"
         private const val KEY_CONTROL_CHANNEL_MODE_PREFIX = "control_channel_mode_car_"
+        private const val KEY_CUSTOM_CAR_ALIAS_PREFIX = "custom_car_alias_"
         private const val KEY_SHARE_CAR_FLAG = "vehicle_share_car_flag"
         private const val KEY_CACHED_VEHICLES = "cached_vehicles_json"
         private const val KEY_OFFLINE_STATUS = "offline_car_status_json"

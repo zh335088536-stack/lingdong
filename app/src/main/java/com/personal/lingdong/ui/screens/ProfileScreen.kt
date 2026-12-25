@@ -1261,7 +1261,7 @@ internal fun BleSettingsSheet(
 ) {
     val colors = LocalLingDongColors.current
     val context = androidx.compose.ui.platform.LocalContext.current
-    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val chipColors = FilterChipDefaults.filterChipColors(
         selectedContainerColor = colors.accentGlow,

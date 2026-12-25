@@ -462,10 +462,30 @@ class BleAutoControlService : Service() {
                     hasPasswordInfo = false
                 )
                 val match = BleProtocolCodec.detectProtocolFromGattServices(services, hint)
-                val prefixes = services.take(6).joinToString(",") { BleProtocolCodec.shortUuidPrefix(it.uuid) }
+                val allPrefixes = services.joinToString(",") { BleProtocolCodec.shortUuidPrefix(it.uuid) }
+                val hasCts1805 = services.any { BleProtocolCodec.shortUuidPrefix(it.uuid).equals("00001805", ignoreCase = true) }
+                val fullGattDump = services.joinToString("; ") { svc ->
+                    val svcPrefix = BleProtocolCodec.shortUuidPrefix(svc.uuid)
+                    val chars = svc.characteristics.orEmpty().joinToString(",") { ch ->
+                        val p = ch.properties
+                        val flags = buildString {
+                            if ((p and BluetoothGattCharacteristic.PROPERTY_READ) != 0) append('R')
+                            if ((p and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) append('W')
+                            if ((p and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) append('w')
+                            if ((p and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) append('N')
+                            if ((p and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) append('I')
+                        }.ifEmpty { "-" }
+                        "${BleProtocolCodec.shortUuidPrefix(ch.uuid)}:$flags"
+                    }
+                    "$svcPrefix($chars)"
+                }
                 DiagnosticLogger.log(
                     DiagCategory.BLE,
-                    "source=AUTO_BLE gattServicesDiscovered status=$status(${BleProtocolCodec.gattStatusName(status)}) serviceCount=${services.size} matchedProtocol=${match?.protocol?.key ?: "unknown"} variant=${match?.variantLabel ?: "none"} servicePrefix=${match?.serviceUuidPrefix ?: "none"} seenPrefixes=[$prefixes] connectMs=$elapsedMs"
+                    "source=AUTO_BLE gattServicesDiscovered status=$status(${BleProtocolCodec.gattStatusName(status)}) serviceCount=${services.size} matchedProtocol=${match?.protocol?.key ?: "unknown"} variant=${match?.variantLabel ?: "none"} servicePrefix=${match?.serviceUuidPrefix ?: "none"} hasCts1805=$hasCts1805 seenPrefixes=[$allPrefixes] connectMs=$elapsedMs"
+                )
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE gattServicesFull [$fullGattDump]"
                 )
                 if (status != BluetoothGatt.GATT_SUCCESS) return
 

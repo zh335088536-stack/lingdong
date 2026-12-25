@@ -49,6 +49,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ElectricMoped
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
@@ -67,6 +68,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -131,6 +133,7 @@ fun DashboardScreen(
     isDarkTheme: Boolean,
     onRefresh: () -> Unit,
     onSelectCar: (UserCar) -> Unit,
+    onRenameCar: (carId: String, alias: String?) -> Unit = { _, _ -> },
     onSwipeCar: (Int) -> Unit = {},
     onExecuteCommand: (tileKey: String, command: VehicleCommand) -> Unit,
     onPinShortcut: (carId: String, carName: String, command: VehicleCommand, channel: ShortcutChannel) -> Unit = { _, _, _, _ -> },
@@ -168,7 +171,9 @@ fun DashboardScreen(
     var showLocationMap by remember { mutableStateOf(false) }
     var pendingPinCommand by remember { mutableStateOf<VehicleCommand?>(null) }
 
-    val rawTitle = state.activeCar?.displayName
+    val activeCarIdForTitle = state.activeCar?.carId ?: status?.carId.orEmpty()
+    val rawTitle = state.customCarAliases[activeCarIdForTitle]?.takeIf { it.isNotBlank() }
+        ?: state.activeCar?.displayName
         ?: status?.carName?.takeIf { it.isNotBlank() }
         ?: "我的台铃"
     val cleanTitle = remember(rawTitle) { trimRedundantVehicleSuffix(rawTitle) }
@@ -189,24 +194,37 @@ fun DashboardScreen(
         )
     }
 
-    // 长按控车按钮固定桌面快捷方式弹窗
+    // 长按控车按钮固定桌面快捷方式弹窗（对齐通道限制：无云端参数时置灰云控按钮）
     pendingPinCommand?.let { cmd ->
         val carId = state.activeCar?.carId ?: status?.carId.orEmpty()
+        val supportsCloud = status?.supportsCloudMqtt == true
         AlertDialog(
             onDismissRequest = { pendingPinCommand = null },
             containerColor = colors.bgSurface,
             titleContentColor = colors.textPrimary,
             textContentColor = colors.textSecondary,
             title = { Text("固定到桌面快捷方式") },
-            text = { Text("将「$cleanTitle · ${cmd.label}」固定到系统桌面，选择默认执行通道：") },
+            text = {
+                Text(
+                    if (supportsCloud) {
+                        "将「$cleanTitle · ${cmd.label}」固定到系统桌面（点击静默执行，不弹进应用），选择默认执行通道："
+                    } else {
+                        "将「$cleanTitle · ${cmd.label}」固定到系统桌面（当前车辆不支持云端通道，仅可使用蓝牙近场）："
+                    }
+                )
+            },
             confirmButton = {
                 TextButton(
+                    enabled = supportsCloud,
                     onClick = {
                         pendingPinCommand = null
                         onPinShortcut(carId, cleanTitle, cmd, ShortcutChannel.CLOUD)
                     }
                 ) {
-                    Text("云控快捷方式", color = colors.accentElectric)
+                    Text(
+                        "云控快捷方式",
+                        color = if (supportsCloud) colors.accentElectric else colors.textTertiary
+                    )
                 }
             },
             dismissButton = {
@@ -216,7 +234,10 @@ fun DashboardScreen(
                         onPinShortcut(carId, cleanTitle, cmd, ShortcutChannel.BLE)
                     }
                 ) {
-                    Text("蓝牙近场", color = colors.textSecondary)
+                    Text(
+                        "蓝牙近场",
+                        color = if (supportsCloud) colors.textSecondary else colors.accentElectric
+                    )
                 }
             }
         )
@@ -226,6 +247,7 @@ fun DashboardScreen(
         GarageCarSwitcherSheet(
             cars = state.cars,
             activeCarId = state.activeCar?.carId ?: status?.carId,
+            customAliases = state.customCarAliases,
             fallbackTitle = cleanTitle,
             isRefreshing = state.isRefreshing,
             onRefresh = onRefresh,
@@ -233,6 +255,7 @@ fun DashboardScreen(
                 carMenuExpanded = false
                 onSelectCar(car)
             },
+            onRenameCar = onRenameCar,
             onDismiss = { carMenuExpanded = false }
         )
     }
@@ -1373,14 +1396,61 @@ private fun BreathingOnlinePill(online: Boolean) {
 private fun GarageCarSwitcherSheet(
     cars: List<UserCar>,
     activeCarId: String?,
+    customAliases: Map<String, String>,
     fallbackTitle: String,
     isRefreshing: Boolean,
     onRefresh: () -> Unit,
     onSelectCar: (UserCar) -> Unit,
+    onRenameCar: (carId: String, alias: String?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val colors = LocalLingDongColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var editingCar by remember { mutableStateOf<UserCar?>(null) }
+    var draftAlias by remember { mutableStateOf("") }
+
+    editingCar?.let { target ->
+        AlertDialog(
+            onDismissRequest = { editingCar = null },
+            containerColor = colors.bgSurface,
+            titleContentColor = colors.textPrimary,
+            textContentColor = colors.textSecondary,
+            title = { Text("自定义车辆备注名") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "仅保存在本机，首页、车库、小组件与桌面快捷方式将统一显示此备注名（留空则恢复默认）。",
+                        style = LingDongType.Caption,
+                        color = colors.textSecondary
+                    )
+                    OutlinedTextField(
+                        value = draftAlias,
+                        onValueChange = { draftAlias = it.take(12) },
+                        singleLine = true,
+                        placeholder = { Text("例如：通勤车 / 备用车") },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onRenameCar(target.carId, draftAlias.trim().ifBlank { null })
+                        editingCar = null
+                    }
+                ) {
+                    Text("保存", color = colors.accentElectric)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingCar = null }) {
+                    Text("取消", color = colors.textSecondary)
+                }
+            }
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -1538,12 +1608,18 @@ private fun GarageCarSwitcherSheet(
                                 }
 
                                 // 车名 + 标签 + 在线态
+                                val alias = customAliases[car.carId]?.takeIf { it.isNotBlank() }
+                                val frameSuffix = car.frame.filter { it.isLetterOrDigit() }.takeLast(4).uppercase()
+                                val displayLabel = alias ?: run {
+                                    val base = trimRedundantVehicleSuffix(car.displayName)
+                                    if (cars.size > 1 && frameSuffix.isNotBlank()) "$base · $frameSuffix" else base
+                                }
                                 Column(
                                     modifier = Modifier.weight(1f),
                                     verticalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
                                     Text(
-                                        text = trimRedundantVehicleSuffix(car.displayName),
+                                        text = displayLabel,
                                         style = LingDongType.CardTitle,
                                         fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
                                         color = colors.textPrimary,
@@ -1584,7 +1660,21 @@ private fun GarageCarSwitcherSheet(
                                     }
                                 }
 
-                                // 选中指示
+                                // 编辑备注名按钮 + 选中指示
+                                IconButton(
+                                    onClick = {
+                                        draftAlias = customAliases[car.carId].orEmpty()
+                                        editingCar = car
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Edit,
+                                        contentDescription = "编辑车辆备注名",
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                                 if (isCurrent) {
                                     Icon(
                                         imageVector = Icons.Default.CheckCircle,

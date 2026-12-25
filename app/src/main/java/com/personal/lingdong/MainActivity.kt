@@ -218,6 +218,7 @@ private fun LingDongRoot(
                                 isDarkTheme = isDarkTheme,
                                 onRefresh = viewModel::refreshDashboard,
                                 onSelectCar = viewModel::selectActiveCar,
+                                onRenameCar = viewModel::saveCustomCarAlias,
                                 onSwipeCar = viewModel::switchCarByDelta,
                                 onExecuteCommand = viewModel::executeControlTile,
                                 onPinShortcut = viewModel::pinShortcut,
