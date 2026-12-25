@@ -846,6 +846,8 @@ internal fun BatteryConfigSheet(
         mutableStateOf((currentManualKm ?: apiMileageKm)?.let { String.format(Locale.US, "%.1f", it) }.orEmpty())
     }
 
+    var samplesExpanded by remember { mutableStateOf(false) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -862,23 +864,23 @@ internal fun BatteryConfigSheet(
         ) {
             Text("电池参数与智能校准", style = LingDongType.ScreenTitle, color = colors.textPrimary)
 
-            // 校准状态摘要 + 一键满电锚点
+            // 卡片 1：校准状态总览 + 一键满电锚点
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(18.dp),
                 color = colors.bgSurfaceElevated,
                 border = BorderStroke(1.dp, colors.borderSubtle)
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
                                 text = calibrationSummary.calibratedSoc?.let { "当前校准电量：$it%" } ?: "等待电压校准",
                                 style = LingDongType.CardTitle,
@@ -898,6 +900,30 @@ internal fun BatteryConfigSheet(
                             Text("设为满电100%", style = LingDongType.Caption, color = colors.accentElectric)
                         }
                     }
+
+                    // 校准电量细进度条
+                    val socFrac = (calibrationSummary.calibratedSoc ?: 0).coerceIn(0, 100) / 100f
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(99.dp))
+                            .background(colors.bgSurface)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(socFrac)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(99.dp))
+                                .background(
+                                    when {
+                                        socFrac <= 0.2f -> colors.warning
+                                        else -> colors.accentElectric
+                                    }
+                                )
+                        )
+                    }
+
                     if (spec.fullChargeAnchorV != null || spec.fullChargeAnchorMileageKm != null) {
                         val anchorVText = spec.fullChargeAnchorV?.let { String.format(Locale.CHINA, "%.1fV", it) } ?: "--"
                         val anchorKmText = spec.fullChargeAnchorMileageKm?.let { String.format(Locale.CHINA, "%.1f km", it) } ?: "--"
@@ -907,6 +933,7 @@ internal fun BatteryConfigSheet(
                             color = colors.textTertiary
                         )
                     }
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -922,200 +949,296 @@ internal fun BatteryConfigSheet(
                 }
             }
 
-            // 电池化学类型（匹配不同非线性 OCV 曲线）
-            Text("电池类型（决定电压-电量曲线）", style = LingDongType.CardTitle, color = colors.textPrimary)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                com.personal.lingdong.data.model.BatteryChemistry.entries.forEach { chem ->
-                    FilterChip(
-                        selected = chemistry == chem,
-                        onClick = { chemistry = chem },
-                        label = { Text(chem.label) },
-                        colors = chipColors
-                    )
-                }
-            }
-
-            HorizontalDivider(color = colors.borderSubtle)
-
-            Row(
+            // 卡片 2：电池规格配置（无 4+1 换行，左右输入框严格等高）
+            Surface(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                shape = RoundedCornerShape(18.dp),
+                color = colors.bgSurfaceElevated,
+                border = BorderStroke(1.dp, colors.borderSubtle)
             ) {
-                Text("标称电压（36V ~ 96V）", style = LingDongType.CardTitle, color = colors.textPrimary)
-                Text("${nominalV}V", style = LingDongType.BodyTabular, color = colors.accentElectric)
-            }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(48, 60, 72, 84, 96).forEach { v ->
-                    FilterChip(
-                        selected = !autoInferV && nominalV == v,
-                        onClick = {
-                            nominalV = v
-                            autoInferV = false
-                        },
-                        label = { Text("${v}V") },
-                        colors = chipColors
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("按车况电压智能推断标称电压", style = LingDongType.Caption, color = colors.textSecondary)
-                Switch(
-                    checked = autoInferV,
-                    onCheckedChange = { autoInferV = it },
-                    colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
-                )
-            }
-
-            HorizontalDivider(color = colors.borderSubtle)
-
-            Text("电池容量（Ah）", style = LingDongType.CardTitle, color = colors.textPrimary)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(20, 30, 32, 45, 48).forEach { ah ->
-                    FilterChip(
-                        selected = capacityInput.toIntOrNull() == ah,
-                        onClick = { capacityInput = ah.toString() },
-                        label = { Text("${ah}Ah") },
-                        colors = chipColors
-                    )
-                }
-            }
-            OutlinedTextField(
-                value = capacityInput,
-                onValueChange = { capacityInput = it.filter { c -> c.isDigit() }.take(3) },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("自定义容量（Ah）") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = colors.accentElectric,
-                    unfocusedBorderColor = colors.borderSubtle,
-                    focusedTextColor = colors.textPrimary,
-                    unfocusedTextColor = colors.textPrimary
-                )
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedTextField(
-                    value = fullAnchorInput,
-                    onValueChange = { fullAnchorInput = it },
-                    modifier = Modifier.weight(1f),
-                    label = { Text("满电电压（V）") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = colors.accentElectric,
-                        unfocusedBorderColor = colors.borderSubtle,
-                        focusedTextColor = colors.textPrimary,
-                        unfocusedTextColor = colors.textPrimary
-                    )
-                )
-                OutlinedTextField(
-                    value = fullRangeInput,
-                    onValueChange = { fullRangeInput = it.filter { c -> c.isDigit() || c == '.' }.take(5) },
-                    modifier = Modifier.weight(1f),
-                    label = { Text("满电实测续航(km)") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = colors.accentElectric,
-                        unfocusedBorderColor = colors.borderSubtle,
-                        focusedTextColor = colors.textPrimary,
-                        unfocusedTextColor = colors.textPrimary
-                    )
-                )
-            }
-
-            Button(
-                onClick = {
-                    val cap = capacityInput.toIntOrNull()?.coerceIn(1, 300) ?: 48
-                    val anchor = fullAnchorInput.trim().toDoubleOrNull()
-                    val fullRange = fullRangeInput.trim().toDoubleOrNull()?.takeIf { it in 15.0..400.0 }
-                    onSaveSpec(
-                        spec.copy(
-                            nominalVoltage = nominalV.coerceIn(36, 96),
-                            capacityAh = cap,
-                            fullChargeAnchorV = anchor,
-                            autoInferredVoltage = autoInferV,
-                            chemistry = chemistry,
-                            estimatedFullRangeKm = fullRange,
-                            preferCalibratedDisplay = preferCalibrated
-                        )
-                    )
-                },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accentElectric, contentColor = colors.bgCanvas)
-            ) {
-                Text("保存电池参数与校准设置", fontWeight = FontWeight.SemiBold)
-            }
-
-            HorizontalDivider(color = colors.borderSubtle)
-
-            Text("手动校准总里程", style = LingDongType.CardTitle, color = colors.textPrimary)
-            OutlinedTextField(
-                value = mileageInput,
-                onValueChange = { mileageInput = it },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("总里程（km）") },
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = colors.accentElectric,
-                    unfocusedBorderColor = colors.borderSubtle,
-                    focusedTextColor = colors.textPrimary,
-                    unfocusedTextColor = colors.textPrimary
-                )
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedButton(
-                    onClick = { onSaveManualMileage(null) },
-                    modifier = Modifier.weight(1f),
-                    border = BorderStroke(1.dp, colors.borderSubtle)
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("恢复自动", color = colors.textSecondary)
-                }
-                Button(
-                    onClick = {
-                        mileageInput.trim().toDoubleOrNull()?.takeIf { it in 1.0..1_000_000.0 }?.let {
-                            onSaveManualMileage(it)
+                    Text("电池规格配置", style = LingDongType.CardTitle, color = colors.textPrimary)
+
+                    // 电池化学类型：单行 3 等宽
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("电池类型（决定电压-电量曲线）", style = LingDongType.Caption, color = colors.textSecondary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            com.personal.lingdong.data.model.BatteryChemistry.entries.forEach { chem ->
+                                CompactOptionPill(
+                                    label = chem.label,
+                                    selected = chemistry == chem,
+                                    onClick = { chemistry = chem },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                         }
-                    },
-                    modifier = Modifier.weight(1f),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.bgSurfaceElevated, contentColor = colors.accentElectric)
-                ) {
-                    Text("保存校准")
-                }
-            }
+                    }
 
-            if (voltageMileageSamples.isNotEmpty() || calibrationSummary.sampleCount > 0) {
-                HorizontalDivider(color = colors.borderSubtle)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text("采样记录（${voltageMileageSamples.size} 条）", style = LingDongType.Caption, color = colors.textSecondary)
-                    TextButton(onClick = onClearSamples) {
-                        Text("清空", color = colors.danger)
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 标称电压：单行 5 等宽（消灭 4+1 孤儿按钮）
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("标称电压（36V ~ 96V）", style = LingDongType.Caption, color = colors.textSecondary)
+                            Text("${nominalV}V", style = LingDongType.BodyTabular, color = colors.accentElectric)
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(48, 60, 72, 84, 96).forEach { v ->
+                                CompactOptionPill(
+                                    label = "${v}V",
+                                    selected = !autoInferV && nominalV == v,
+                                    onClick = {
+                                        nominalV = v
+                                        autoInferV = false
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("按车况电压智能推断标称电压", style = LingDongType.Caption, color = colors.textSecondary)
+                            Switch(
+                                checked = autoInferV,
+                                onCheckedChange = { autoInferV = it },
+                                colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 电池容量：单行 5 等宽 + 自定义输入
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("电池容量（Ah）", style = LingDongType.Caption, color = colors.textSecondary)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(20, 30, 32, 45, 48).forEach { ah ->
+                                CompactOptionPill(
+                                    label = "${ah}Ah",
+                                    selected = capacityInput.toIntOrNull() == ah,
+                                    onClick = { capacityInput = ah.toString() },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                        OutlinedTextField(
+                            value = capacityInput,
+                            onValueChange = { capacityInput = it.filter { c -> c.isDigit() }.take(3) },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("自定义容量（Ah）", maxLines = 1) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accentElectric,
+                                unfocusedBorderColor = colors.borderSubtle,
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary
+                            )
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = fullAnchorInput,
+                                onValueChange = { fullAnchorInput = it },
+                                modifier = Modifier.weight(1f),
+                                label = { Text("满电电压(V)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = colors.accentElectric,
+                                    unfocusedBorderColor = colors.borderSubtle,
+                                    focusedTextColor = colors.textPrimary,
+                                    unfocusedTextColor = colors.textPrimary
+                                )
+                            )
+                            OutlinedTextField(
+                                value = fullRangeInput,
+                                onValueChange = { fullRangeInput = it.filter { c -> c.isDigit() || c == '.' }.take(5) },
+                                modifier = Modifier.weight(1f),
+                                label = { Text("满电续航(km)", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = colors.accentElectric,
+                                    unfocusedBorderColor = colors.borderSubtle,
+                                    focusedTextColor = colors.textPrimary,
+                                    unfocusedTextColor = colors.textPrimary
+                                )
+                            )
+                        }
+                    }
+
+                    Button(
+                        onClick = {
+                            val cap = capacityInput.toIntOrNull()?.coerceIn(1, 300) ?: 48
+                            val anchor = fullAnchorInput.trim().toDoubleOrNull()
+                            val fullRange = fullRangeInput.trim().toDoubleOrNull()?.takeIf { it in 15.0..400.0 }
+                            onSaveSpec(
+                                spec.copy(
+                                    nominalVoltage = nominalV.coerceIn(36, 96),
+                                    capacityAh = cap,
+                                    fullChargeAnchorV = anchor,
+                                    autoInferredVoltage = autoInferV,
+                                    chemistry = chemistry,
+                                    estimatedFullRangeKm = fullRange,
+                                    preferCalibratedDisplay = preferCalibrated
+                                )
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accentElectric, contentColor = colors.bgCanvas)
+                    ) {
+                        Text("保存电池参数与校准设置", fontWeight = FontWeight.SemiBold)
                     }
                 }
-                voltageMileageSamples.take(5).forEach { s ->
-                    Text(
-                        text = String.format(Locale.CHINA, "%s · %.1fV · %.1f km", s.timestampText, s.voltage, s.totalMileageKm),
-                        style = LingDongType.CaptionTabular,
-                        color = colors.textTertiary
+            }
+
+            // 卡片 3：总里程校准（独立卡片解耦）
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(18.dp),
+                color = colors.bgSurfaceElevated,
+                border = BorderStroke(1.dp, colors.borderSubtle)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text("手动校准总里程", style = LingDongType.CardTitle, color = colors.textPrimary)
+                    OutlinedTextField(
+                        value = mileageInput,
+                        onValueChange = { mileageInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("总里程（km）") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = colors.accentElectric,
+                            unfocusedBorderColor = colors.borderSubtle,
+                            focusedTextColor = colors.textPrimary,
+                            unfocusedTextColor = colors.textPrimary
+                        )
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { onSaveManualMileage(null) },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.borderSubtle)
+                        ) {
+                            Text("恢复自动", color = colors.textSecondary)
+                        }
+                        Button(
+                            onClick = {
+                                mileageInput.trim().toDoubleOrNull()?.takeIf { it in 1.0..1_000_000.0 }?.let {
+                                    onSaveManualMileage(it)
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = colors.accentElectric.copy(alpha = 0.14f),
+                                contentColor = colors.accentElectric
+                            )
+                        ) {
+                            Text("保存校准", fontWeight = FontWeight.Medium)
+                        }
+                    }
+                }
+            }
+
+            // 卡片 4：采样记录（默认折叠，展开按三列对齐）
+            if (voltageMileageSamples.isNotEmpty() || calibrationSummary.sampleCount > 0) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    color = colors.bgSurfaceElevated,
+                    border = BorderStroke(1.dp, colors.borderSubtle)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { samplesExpanded = !samplesExpanded },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "采样记录（${voltageMileageSamples.size} 条）",
+                                style = LingDongType.CardTitle,
+                                color = colors.textPrimary
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Text(
+                                    text = if (samplesExpanded) "收起 ▴" else "展开 ▾",
+                                    style = LingDongType.Caption,
+                                    color = colors.accentElectric
+                                )
+                                Text(
+                                    text = "清空",
+                                    style = LingDongType.Caption,
+                                    color = colors.danger,
+                                    modifier = Modifier.clickable(onClick = onClearSamples)
+                                )
+                            }
+                        }
+                        if (samplesExpanded) {
+                            HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+                            voltageMileageSamples.take(8).forEach { s ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = s.timestampText,
+                                        style = LingDongType.CaptionTabular,
+                                        color = colors.textTertiary
+                                    )
+                                    Text(
+                                        text = String.format(Locale.CHINA, "%.1fV", s.voltage),
+                                        style = LingDongType.CaptionTabular,
+                                        color = colors.textSecondary
+                                    )
+                                    Text(
+                                        text = String.format(Locale.CHINA, "%.1f km", s.totalMileageKm),
+                                        style = LingDongType.CaptionTabular,
+                                        color = colors.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1292,6 +1415,12 @@ internal fun BleSettingsSheet(
         }
     }
 
+    var showAdvancedBle by remember {
+        mutableStateOf(
+            settings.manualProtocolOverride != null || scanState.isScanning || scanState.devices.isNotEmpty()
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -1308,511 +1437,573 @@ internal fun BleSettingsSheet(
         ) {
             Text("蓝牙近场与无感控车", style = LingDongType.ScreenTitle, color = colors.textPrimary)
 
-            // 控车通道模式（按每辆车独立保存）
+            // ==================== 卡片 1：控车通道 + 蓝牙状态 + 权限状态 ====================
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(18.dp),
                 color = colors.bgSurfaceElevated,
                 border = BorderStroke(1.dp, colors.borderSubtle)
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "控车通道模式（按当前车辆独立保存）",
+                        text = "控车通道（按当前车辆独立保存）",
                         style = LingDongType.CardTitle,
                         color = colors.textPrimary
                     )
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // 单行 3 等宽分段选项卡（不换行）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         com.personal.lingdong.data.model.ControlChannelMode.entries.forEach { mode ->
                             val isMqttOnly = mode == com.personal.lingdong.data.model.ControlChannelMode.MQTT_ONLY
                             val enabled = !isMqttOnly || carSupportsCloudMqtt
-                            FilterChip(
+                            val shortLabel = when (mode) {
+                                com.personal.lingdong.data.model.ControlChannelMode.AUTO_BLE_FIRST -> "自动蓝牙"
+                                com.personal.lingdong.data.model.ControlChannelMode.BLE_ONLY -> "纯蓝牙"
+                                com.personal.lingdong.data.model.ControlChannelMode.MQTT_ONLY -> "仅云端"
+                            }
+                            CompactOptionPill(
+                                label = shortLabel,
                                 selected = settings.controlChannelMode == mode,
                                 enabled = enabled,
                                 onClick = {
                                     onUpdateSettings(settings.copy(controlChannelMode = mode))
                                 },
-                                label = { Text(mode.label) },
-                                colors = chipColors
+                                modifier = Modifier.weight(1f)
                             )
                         }
                     }
                     Text(
                         text = if (!carSupportsCloudMqtt) {
-                            "当前车辆未下发云端通道参数，不支持「纯云端（MQTT）」及云端回退。"
+                            "当前车辆未下发云端通道参数，不支持「仅云端」及云端回退。"
                         } else {
                             settings.controlChannelMode.desc
                         },
                         style = LingDongType.Caption,
                         color = if (!carSupportsCloudMqtt) colors.warning else colors.textSecondary
                     )
-                }
-            }
 
-            // 实时权限与后台保活状态卡（可直弹的系统权限直接弹窗，不能弹窗的精准跳设置页）
-            val allReady = blePermGranted && btEnabled && notifGranted && batteryIgnored
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = colors.bgSurfaceElevated,
-                border = BorderStroke(1.dp, if (allReady) colors.accentElectric.copy(alpha = 0.35f) else colors.borderSubtle)
-            ) {
-                if (allReady) {
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 当前车辆蓝牙识别与协议摘要
+                    val hasMac = !settings.pairedDeviceMac.isNullOrBlank()
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "✓ 无感后台权限已全部就绪",
-                            style = LingDongType.Caption,
-                            color = colors.accentElectric,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "系统设置",
-                            style = LingDongType.Caption,
-                            color = colors.textSecondary,
-                            modifier = Modifier.clickable { openAppDetailsSettings() }
-                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = when {
+                                    hasMac && settings.bleMacAutoSynced -> "车辆蓝牙已自动识别"
+                                    hasMac -> "已手动绑定车辆蓝牙"
+                                    else -> "尚未识别车辆蓝牙（刷新车况同步）"
+                                },
+                                style = LingDongType.Caption,
+                                fontWeight = FontWeight.Medium,
+                                color = if (hasMac) colors.textPrimary else colors.textSecondary
+                            )
+                            if (hasMac) {
+                                Text(
+                                    text = "${settings.pairedDeviceName ?: "台铃车辆"} · ${com.personal.lingdong.data.model.maskBleMac(settings.pairedDeviceMac)}",
+                                    style = LingDongType.CaptionTabular,
+                                    color = colors.textTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = colors.accentElectric.copy(alpha = 0.12f)
+                        ) {
+                            Text(
+                                text = settings.effectiveProtocol.label,
+                                style = LingDongType.Caption,
+                                color = colors.accentElectric,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
                     }
-                } else {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "权限就绪检查（点击缺失项优先直接弹授权窗，系统限制项自动跳转对应设置页）",
-                            style = LingDongType.Caption,
-                            color = colors.textSecondary
-                        )
-                        // 1. 蓝牙扫描权限 & 蓝牙开关
+
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 实时权限与后台保活状态
+                    val allReady = blePermGranted && btEnabled && notifGranted && batteryIgnored
+                    if (allReady) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = when {
-                                    !blePermGranted -> "蓝牙 / 扫描权限"
-                                    !btEnabled -> "手机蓝牙未开启"
-                                    else -> "蓝牙与扫描权限"
-                                },
-                                style = LingDongType.Body,
-                                color = colors.textPrimary
+                                text = "✓ 无感后台权限已全部就绪",
+                                style = LingDongType.Caption,
+                                color = colors.accentElectric,
+                                fontWeight = FontWeight.SemiBold
                             )
-                            if (blePermGranted && btEnabled) {
-                                Text("已就绪", style = LingDongType.Caption, color = colors.accentElectric)
-                            } else {
-                                OutlinedButton(
-                                    onClick = {
-                                        if (!blePermGranted) {
-                                            requestPermissionsAndRun(includeNotification = false) {
-                                                refreshPermissionStates()
-                                            }
-                                        } else {
-                                            runCatching {
-                                                btEnableLauncher.launch(
-                                                    android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
-                                                )
-                                            }.onFailure { openAppDetailsSettings() }
-                                        }
+                            Text(
+                                text = "系统设置 ›",
+                                style = LingDongType.Caption,
+                                color = colors.textSecondary,
+                                modifier = Modifier.clickable { openAppDetailsSettings() }
+                            )
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = "权限就绪检查（缺失项优先直接弹授权窗，系统限制项直达设置页）",
+                                style = LingDongType.Caption,
+                                color = colors.warning
+                            )
+                            // 1. 蓝牙扫描权限 & 蓝牙开关
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = when {
+                                        !blePermGranted -> "蓝牙 / 扫描权限"
+                                        !btEnabled -> "手机蓝牙未开启"
+                                        else -> "蓝牙与扫描权限"
                                     },
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.55f))
-                                ) {
-                                    Text(
-                                        text = if (!blePermGranted) "直接授权" else "开启蓝牙",
-                                        style = LingDongType.Caption,
-                                        color = colors.accentElectric
-                                    )
-                                }
-                            }
-                        }
-                        // 2. 通知权限
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("通知提醒权限", style = LingDongType.Body, color = colors.textPrimary)
-                            if (notifGranted) {
-                                Text("已就绪", style = LingDongType.Caption, color = colors.accentElectric)
-                            } else {
-                                OutlinedButton(
-                                    onClick = {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                            pendingAutoAction = { refreshPermissionStates() }
-                                            pendingFallbackTarget = "notification"
-                                            blePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
-                                        } else {
-                                            openNotificationSettings()
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.55f))
-                                ) {
-                                    Text("直接授权", style = LingDongType.Caption, color = colors.accentElectric)
-                                }
-                            }
-                        }
-                        // 3. 后台电池保活（系统禁止弹窗，直达电池优化页）
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("后台电池不优化", style = LingDongType.Body, color = colors.textPrimary)
-                            if (batteryIgnored) {
-                                Text("已放行", style = LingDongType.Caption, color = colors.accentElectric)
-                            } else {
-                                OutlinedButton(
-                                    onClick = { openBatteryOptimizationSettings() },
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.7f))
-                                ) {
-                                    Text("去开启", style = LingDongType.Caption, color = colors.warning)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 总开关
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("启用蓝牙近场", style = LingDongType.CardTitle, color = colors.textPrimary)
-                    Text(
-                        text = if (settings.requiresBackgroundGuard) "无感守护已按需运行" else "关闭无感开关时不驻留后台",
-                        style = LingDongType.Caption,
-                        color = colors.textTertiary
-                    )
-                }
-                Switch(
-                    checked = settings.enabled,
-                    onCheckedChange = { checked ->
-                        if (checked) {
-                            requestPermissionsAndRun(includeNotification = false) {
-                                onUpdateSettings(settings.copy(enabled = true))
-                            }
-                        } else {
-                            onUpdateSettings(
-                                settings.copy(
-                                    enabled = false,
-                                    autoUnlock = false,
-                                    autoStartAfterUnlock = false,
-                                    leaveAction = com.personal.lingdong.data.model.BleLeaveAction.OFF
+                                    style = LingDongType.Body,
+                                    color = colors.textPrimary
                                 )
-                            )
-                        }
-                    },
-                    colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
-                )
-            }
-
-            HorizontalDivider(color = colors.borderSubtle)
-
-            // 开关一：靠近自动解锁（撤防）
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("靠近自动解锁（撤防）", style = LingDongType.CardTitle, color = colors.textPrimary)
-                    Text("信号达标且校验当前“已设防”时自动撤防", style = LingDongType.Caption, color = colors.textSecondary)
-                }
-                Switch(
-                    checked = settings.autoUnlock,
-                    enabled = settings.enabled,
-                    onCheckedChange = { checked ->
-                        if (checked) {
-                            requestPermissionsAndRun(includeNotification = true) {
-                                onUpdateSettings(settings.copy(autoUnlock = true))
-                            }
-                        } else {
-                            onUpdateSettings(settings.copy(autoUnlock = false, autoStartAfterUnlock = false))
-                        }
-                    },
-                    colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
-                )
-            }
-
-            // 开关二：解锁后自动启动（上电），仅在开关一开启时可用
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("解锁后自动启动（上电）", style = LingDongType.CardTitle, color = colors.textPrimary)
-                        Text("仅在校验当前“已断电”时触发上电", style = LingDongType.Caption, color = colors.textSecondary)
-                    }
-                    Switch(
-                        checked = settings.autoStartAfterUnlock && settings.autoUnlock,
-                        enabled = settings.enabled && settings.autoUnlock,
-                        onCheckedChange = { checked ->
-                            onUpdateSettings(settings.copy(autoStartAfterUnlock = checked))
-                        },
-                        colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
-                    )
-                }
-                Text(
-                    text = "风险提示：请在确认驻车安全时开启，防止隔墙或蓝牙闪断重连导致误上电。",
-                    style = LingDongType.Caption,
-                    color = colors.warning
-                )
-            }
-
-            // 开关三：离开 / 断连处理（可选，默认关闭）
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("离开 / 断连处理（走远 ${settings.leaveDelaySeconds} 秒后触发）", style = LingDongType.Caption, color = colors.textSecondary)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    com.personal.lingdong.data.model.BleLeaveAction.entries.forEach { action ->
-                        FilterChip(
-                            selected = settings.leaveAction == action,
-                            enabled = settings.enabled,
-                            onClick = {
-                                if (action != com.personal.lingdong.data.model.BleLeaveAction.OFF) {
-                                    requestPermissionsAndRun(includeNotification = true) {
-                                        onUpdateSettings(settings.copy(leaveAction = action))
-                                    }
+                                if (blePermGranted && btEnabled) {
+                                    Text("已就绪", style = LingDongType.Caption, color = colors.accentElectric)
                                 } else {
-                                    onUpdateSettings(settings.copy(leaveAction = action))
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (!blePermGranted) {
+                                                requestPermissionsAndRun(includeNotification = false) {
+                                                    refreshPermissionStates()
+                                                }
+                                            } else {
+                                                runCatching {
+                                                    btEnableLauncher.launch(
+                                                        android.content.Intent(android.bluetooth.BluetoothAdapter.ACTION_REQUEST_ENABLE)
+                                                    )
+                                                }.onFailure { openAppDetailsSettings() }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.55f))
+                                    ) {
+                                        Text(
+                                            text = if (!blePermGranted) "直接授权" else "开启蓝牙",
+                                            style = LingDongType.Caption,
+                                            color = colors.accentElectric
+                                        )
+                                    }
                                 }
-                            },
-                            label = { Text(action.label) },
-                            colors = chipColors
-                        )
+                            }
+                            // 2. 通知权限
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("通知提醒权限", style = LingDongType.Body, color = colors.textPrimary)
+                                if (notifGranted) {
+                                    Text("已就绪", style = LingDongType.Caption, color = colors.accentElectric)
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                pendingAutoAction = { refreshPermissionStates() }
+                                                pendingFallbackTarget = "notification"
+                                                blePermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                                            } else {
+                                                openNotificationSettings()
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.55f))
+                                    ) {
+                                        Text("直接授权", style = LingDongType.Caption, color = colors.accentElectric)
+                                    }
+                                }
+                            }
+                            // 3. 后台电池保活
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("后台电池不优化", style = LingDongType.Body, color = colors.textPrimary)
+                                if (batteryIgnored) {
+                                    Text("已放行", style = LingDongType.Caption, color = colors.accentElectric)
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { openBatteryOptimizationSettings() },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.7f))
+                                    ) {
+                                        Text("去开启", style = LingDongType.Caption, color = colors.warning)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-                if (settings.controlChannelMode == com.personal.lingdong.data.model.ControlChannelMode.BLE_ONLY &&
-                    (settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_STOP_AND_LOCK ||
-                        settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_LOCK)
-                ) {
-                    Text(
-                        text = "当前为「纯蓝牙（BLE）」模式，离开后不会触发云端 MQTT 关机/设防，仅发离开提醒。",
-                        style = LingDongType.Caption,
-                        color = colors.warning
-                    )
-                } else if (settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_STOP_AND_LOCK) {
-                    Text(
-                        text = "安全机制：离开触发前会连续校验车辆位置静止（位移 ≤ 12m）且未返回，确认驻车后再依次执行关机与设防，骑行中不会误断电。",
-                        style = LingDongType.Caption,
-                        color = colors.textSecondary
-                    )
-                }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("靠近自动开座桶", style = LingDongType.CardTitle, color = colors.textPrimary)
-                Switch(
-                    checked = settings.nearSeatOpen,
-                    enabled = settings.enabled,
-                    onCheckedChange = { onUpdateSettings(settings.copy(nearSeatOpen = it)) },
-                    colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
-                )
-            }
-
-            HorizontalDivider(color = colors.borderSubtle)
-
-            // 防误触：RSSI 触发阈值 + 重连冷却防抖
-            Text("触发距离（约估距离 / 信号阈值）", style = LingDongType.Caption, color = colors.textSecondary)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                com.personal.lingdong.data.model.BleRssiThreshold.entries.forEach { level ->
-                    FilterChip(
-                        selected = settings.rssiThresholdDbm == level.dbm,
-                        onClick = { onUpdateSettings(settings.copy(rssiThresholdDbm = level.dbm)) },
-                        label = { Text(level.label) },
-                        colors = chipColors
-                    )
-                }
-            }
-            Text(
-                text = "实际触发距离会受口袋遮挡、金属车身与墙体影响",
-                style = LingDongType.Caption,
-                color = colors.textTertiary
-            )
-
-            Text("断连冷却去重（真正断开满冷却期才允许再次触发）", style = LingDongType.Caption, color = colors.textSecondary)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(30, 60, 120).forEach { sec ->
-                    FilterChip(
-                        selected = settings.cooldownSeconds == sec,
-                        onClick = { onUpdateSettings(settings.copy(cooldownSeconds = sec)) },
-                        label = { Text("${sec} 秒") },
-                        colors = chipColors
-                    )
-                }
-            }
-
-            HorizontalDivider(color = colors.borderSubtle)
-
-            // 显眼提示：官方 App 占用 BLE 会导致扫不到/连不上
+            // ==================== 卡片 2：无感控车核心开关 ====================
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                color = colors.warning.copy(alpha = 0.12f),
-                border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.4f))
-            ) {
-                Text(
-                    text = "提示：若台铃官方 App 正在后台连接车辆，BLE 会被占用导致扫不到，请先关闭官方 App 再连接。",
-                    style = LingDongType.Caption,
-                    color = colors.warning,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
-                )
-            }
-
-            // 协议自动探测结果展示（仅在高级设置里保留手动覆盖选项）
-            var showAdvancedProtocol by remember { mutableStateOf(settings.manualProtocolOverride != null) }
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(18.dp),
                 color = colors.bgSurfaceElevated,
                 border = BorderStroke(1.dp, colors.borderSubtle)
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    // 总开关
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("蓝牙控车协议（按当前车辆独立缓存）", style = LingDongType.Caption, color = colors.textSecondary)
+                            Text("启用蓝牙近场", style = LingDongType.CardTitle, color = colors.textPrimary)
                             Text(
-                                text = settings.protocolDisplayLabel,
-                                style = LingDongType.CardTitle,
-                                color = if (settings.detectedProtocol != null || settings.manualProtocolOverride != null) {
-                                    colors.accentElectric
-                                } else {
-                                    colors.textSecondary
-                                }
+                                text = if (settings.requiresBackgroundGuard) "无感守护已按需运行" else "关闭无感开关时不驻留后台",
+                                style = LingDongType.Caption,
+                                color = colors.textTertiary
                             )
                         }
-                        Text(
-                            text = if (showAdvancedProtocol) "收起高级" else "高级覆盖",
-                            style = LingDongType.Caption,
-                            color = colors.accentElectric,
-                            modifier = Modifier.clickable { showAdvancedProtocol = !showAdvancedProtocol }
+                        Switch(
+                            checked = settings.enabled,
+                            onCheckedChange = { checked ->
+                                if (checked) {
+                                    requestPermissionsAndRun(includeNotification = false) {
+                                        onUpdateSettings(settings.copy(enabled = true))
+                                    }
+                                } else {
+                                    onUpdateSettings(
+                                        settings.copy(
+                                            enabled = false,
+                                            autoUnlock = false,
+                                            autoStartAfterUnlock = false,
+                                            leaveAction = com.personal.lingdong.data.model.BleLeaveAction.OFF
+                                        )
+                                    )
+                                }
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
                         )
                     }
-                    if (showAdvancedProtocol) {
-                        Text(
-                            text = "默认在 GATT 连接后按 Service/Characteristic UUID 自动匹配（78 帧 / 85 帧 / QGJ），仅在异常车型时手动覆盖：",
-                            style = LingDongType.Caption,
-                            color = colors.textTertiary
+
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 靠近自动解锁（撤防）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("靠近自动解锁（撤防）", style = LingDongType.Body, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                            Text("信号达标且当前“已设防”时自动撤防", style = LingDongType.Caption, color = colors.textSecondary)
+                        }
+                        Switch(
+                            checked = settings.autoUnlock,
+                            enabled = settings.enabled,
+                            onCheckedChange = { checked ->
+                                if (checked) {
+                                    requestPermissionsAndRun(includeNotification = true) {
+                                        onUpdateSettings(settings.copy(autoUnlock = true))
+                                    }
+                                } else {
+                                    onUpdateSettings(settings.copy(autoUnlock = false, autoStartAfterUnlock = false))
+                                }
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
                         )
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = settings.manualProtocolOverride == null,
-                                onClick = { onUpdateSettings(settings.copy(manualProtocolOverride = null)) },
-                                label = { Text("自动识别") },
-                                colors = chipColors
+                    }
+
+                    // 解锁后自动启动（上电）
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("解锁后自动启动（上电）", style = LingDongType.Body, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                                Text("仅在校验当前“已断电”时触发上电", style = LingDongType.Caption, color = colors.textSecondary)
+                            }
+                            Switch(
+                                checked = settings.autoStartAfterUnlock && settings.autoUnlock,
+                                enabled = settings.enabled && settings.autoUnlock,
+                                onCheckedChange = { checked ->
+                                    onUpdateSettings(settings.copy(autoStartAfterUnlock = checked))
+                                },
+                                colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
                             )
-                            BleProtocolType.entries.forEach { proto ->
-                                FilterChip(
-                                    selected = settings.manualProtocolOverride == proto,
-                                    onClick = { onUpdateSettings(settings.copy(protocol = proto, manualProtocolOverride = proto)) },
-                                    label = { Text(proto.label) },
-                                    colors = chipColors
-                                )
+                        }
+                        if (settings.autoStartAfterUnlock && settings.autoUnlock) {
+                            Text(
+                                text = "注意：请在驻车安全环境开启，防止隔墙或闪断重连误上电。",
+                                style = LingDongType.Caption,
+                                color = colors.warning
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 离开 / 断连处理：整齐 2x2 网格
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "离开 / 断连处理（走远 ${settings.leaveDelaySeconds} 秒后触发）",
+                            style = LingDongType.Caption,
+                            color = colors.textSecondary
+                        )
+                        val leaveRows = com.personal.lingdong.data.model.BleLeaveAction.entries.chunked(2)
+                        leaveRows.forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rowItems.forEach { action ->
+                                    CompactOptionPill(
+                                        label = action.label,
+                                        selected = settings.leaveAction == action,
+                                        enabled = settings.enabled,
+                                        onClick = {
+                                            if (action != com.personal.lingdong.data.model.BleLeaveAction.OFF) {
+                                                requestPermissionsAndRun(includeNotification = true) {
+                                                    onUpdateSettings(settings.copy(leaveAction = action))
+                                                }
+                                            } else {
+                                                onUpdateSettings(settings.copy(leaveAction = action))
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             }
                         }
+                        if (settings.controlChannelMode == com.personal.lingdong.data.model.ControlChannelMode.BLE_ONLY &&
+                            (settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_STOP_AND_LOCK ||
+                                settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_LOCK)
+                        ) {
+                            Text(
+                                text = "当前为「纯蓝牙」模式，离开后不会触发云端关机/设防，仅发离开提醒。",
+                                style = LingDongType.Caption,
+                                color = colors.warning
+                            )
+                        } else if (settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_STOP_AND_LOCK) {
+                            Text(
+                                text = "安全校验：触发前确认车辆静止（位移 ≤ 12m）且未返回，骑行中不会误断电。",
+                                style = LingDongType.Caption,
+                                color = colors.textTertiary
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 靠近自动开座桶
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("靠近自动开座桶", style = LingDongType.Body, fontWeight = FontWeight.Medium, color = colors.textPrimary)
+                        Switch(
+                            checked = settings.nearSeatOpen,
+                            enabled = settings.enabled,
+                            onCheckedChange = { onUpdateSettings(settings.copy(nearSeatOpen = it)) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = colors.bgCanvas, checkedTrackColor = colors.accentElectric)
+                        )
                     }
                 }
             }
 
-            HorizontalDivider(color = colors.borderSubtle)
+            // ==================== 卡片 3：高级参数与设备调试（默认折叠） ====================
+            val rssiBrief = com.personal.lingdong.data.model.BleRssiThreshold.entries
+                .firstOrNull { it.dbm == settings.rssiThresholdDbm }
+                ?.let { "${it.dbm}dBm" } ?: "${settings.rssiThresholdDbm}dBm"
 
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
+                shape = RoundedCornerShape(18.dp),
                 color = colors.bgSurfaceElevated,
                 border = BorderStroke(1.dp, colors.borderSubtle)
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val hasMac = !settings.pairedDeviceMac.isNullOrBlank()
-                    Text(
-                        text = when {
-                            hasMac && settings.bleMacAutoSynced -> "已自动识别车辆蓝牙（来自官方车况）"
-                            hasMac -> "已手动绑定车辆蓝牙"
-                            else -> "尚未识别车辆蓝牙（刷新车况后自动同步）"
-                        },
-                        style = LingDongType.CardTitle,
-                        color = if (hasMac) colors.accentElectric else colors.textSecondary
-                    )
-                    if (hasMac) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showAdvancedBle = !showAdvancedBle },
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("高级参数与设备调试", style = LingDongType.CardTitle, color = colors.textPrimary)
+                            Text(
+                                text = "阈值 $rssiBrief · 冷却 ${settings.cooldownSeconds}s · ${settings.protocolDisplayLabel}",
+                                style = LingDongType.CaptionTabular,
+                                color = colors.textTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Text(
-                            text = "${settings.pairedDeviceName ?: "台铃车辆"} · ${com.personal.lingdong.data.model.maskBleMac(settings.pairedDeviceMac)}",
-                            style = LingDongType.CaptionTabular,
-                            color = colors.textSecondary
+                            text = if (showAdvancedBle) "收起 ▴" else "展开 ▾",
+                            style = LingDongType.Caption,
+                            color = colors.accentElectric
                         )
                     }
-                }
-            }
 
-            OutlinedButton(
-                onClick = {
-                    if (scanState.isScanning) {
-                        onStopScan()
-                    } else {
-                        requestPermissionsAndRun(includeNotification = false) { onStartScan() }
-                    }
-                },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.5f))
-            ) {
-                Text(
-                    text = if (scanState.isScanning) "停止扫描" else "手动扫描 / 更换蓝牙设备（备用）",
-                    color = colors.accentElectric
-                )
-            }
+                    if (showAdvancedBle) {
+                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
 
-            Text(text = scanState.statusText, style = LingDongType.Caption, color = colors.textTertiary)
-
-            if (scanState.devices.isNotEmpty()) {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 180.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(scanState.devices) { dev ->
-                        Surface(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onPairDevice(dev) },
-                            shape = RoundedCornerShape(12.dp),
-                            color = colors.bgSurfaceElevated,
-                            border = BorderStroke(1.dp, colors.borderSubtle)
-                        ) {
+                        // 触发距离：单行 3 等宽
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("触发距离（约估距离 / 信号阈值）", style = LingDongType.Caption, color = colors.textSecondary)
                             Row(
-                                modifier = Modifier.padding(12.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(dev.name, style = LingDongType.Body, color = colors.textPrimary)
-                                Text("${dev.rssi} dBm", style = LingDongType.CaptionTabular, color = colors.accentElectric)
+                                com.personal.lingdong.data.model.BleRssiThreshold.entries.forEach { level ->
+                                    val compactText = when (level) {
+                                        com.personal.lingdong.data.model.BleRssiThreshold.NEAR -> "1-2m\n-60dBm"
+                                        com.personal.lingdong.data.model.BleRssiThreshold.MEDIUM -> "3-5m\n-68dBm"
+                                        com.personal.lingdong.data.model.BleRssiThreshold.FAR -> "6-10m\n-75dBm"
+                                    }
+                                    CompactOptionPill(
+                                        label = compactText,
+                                        selected = settings.rssiThresholdDbm == level.dbm,
+                                        maxLines = 2,
+                                        onClick = { onUpdateSettings(settings.copy(rssiThresholdDbm = level.dbm)) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "实际距离会受口袋遮挡、金属车身与墙体影响",
+                                style = LingDongType.Caption,
+                                color = colors.textTertiary
+                            )
+                        }
+
+                        // 断连冷却去重：单行 3 等宽
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("断连冷却去重（真正断开满冷却期才允许再次触发）", style = LingDongType.Caption, color = colors.textSecondary)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(30, 60, 120).forEach { sec ->
+                                    CompactOptionPill(
+                                        label = "${sec} 秒",
+                                        selected = settings.cooldownSeconds == sec,
+                                        onClick = { onUpdateSettings(settings.copy(cooldownSeconds = sec)) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                        // 协议覆盖
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("蓝牙控车协议覆盖（默认 GATT 自动识别）", style = LingDongType.Caption, color = colors.textSecondary)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = settings.manualProtocolOverride == null,
+                                    onClick = { onUpdateSettings(settings.copy(manualProtocolOverride = null)) },
+                                    label = { Text("自动识别") },
+                                    colors = chipColors
+                                )
+                                BleProtocolType.entries.forEach { proto ->
+                                    FilterChip(
+                                        selected = settings.manualProtocolOverride == proto,
+                                        onClick = { onUpdateSettings(settings.copy(protocol = proto, manualProtocolOverride = proto)) },
+                                        label = { Text(proto.label) },
+                                        colors = chipColors
+                                    )
+                                }
+                            }
+                        }
+
+                        // 官方 App 占用提示
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            color = colors.warning.copy(alpha = 0.10f),
+                            border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.35f))
+                        ) {
+                            Text(
+                                text = "提示：若台铃官方 App 在后台连接车辆，BLE 会被占用导致扫不到，请先关闭官方 App 再试。",
+                                style = LingDongType.Caption,
+                                color = colors.warning,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+
+                        // 手动扫描（备用）
+                        OutlinedButton(
+                            onClick = {
+                                if (scanState.isScanning) {
+                                    onStopScan()
+                                } else {
+                                    requestPermissionsAndRun(includeNotification = false) { onStartScan() }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.5f))
+                        ) {
+                            Text(
+                                text = if (scanState.isScanning) "停止扫描" else "手动扫描 / 更换蓝牙设备（备用）",
+                                color = colors.accentElectric
+                            )
+                        }
+
+                        if (scanState.isScanning || scanState.devices.isNotEmpty() || scanState.statusText != "未扫描") {
+                            Text(text = scanState.statusText, style = LingDongType.Caption, color = colors.textTertiary)
+                        }
+
+                        if (scanState.devices.isNotEmpty()) {
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 180.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                items(scanState.devices) { dev ->
+                                    Surface(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { onPairDevice(dev) },
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = colors.bgSurface,
+                                        border = BorderStroke(1.dp, colors.borderSubtle)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(12.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(dev.name, style = LingDongType.Body, color = colors.textPrimary)
+                                            Text("${dev.rssi} dBm", style = LingDongType.CaptionTabular, color = colors.accentElectric)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1820,6 +2011,58 @@ internal fun BleSettingsSheet(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
+        }
+    }
+}
+
+@Composable
+private fun CompactOptionPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    maxLines: Int = 1
+) {
+    val colors = LocalLingDongColors.current
+    val bgColor = when {
+        !enabled -> colors.bgSurface.copy(alpha = 0.5f)
+        selected -> colors.accentElectric.copy(alpha = 0.14f)
+        else -> colors.bgSurface
+    }
+    val borderColor = when {
+        !enabled -> colors.borderSubtle.copy(alpha = 0.4f)
+        selected -> colors.accentElectric.copy(alpha = 0.65f)
+        else -> colors.borderSubtle
+    }
+    val textColor = when {
+        !enabled -> colors.textTertiary
+        selected -> colors.accentElectric
+        else -> colors.textSecondary
+    }
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(11.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(11.dp),
+        color = bgColor,
+        border = BorderStroke(if (selected) 1.2.dp else 1.dp, borderColor)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 9.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                style = LingDongType.Caption,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                color = textColor,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center
+            )
         }
     }
 }

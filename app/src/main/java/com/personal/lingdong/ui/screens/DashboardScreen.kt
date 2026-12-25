@@ -45,9 +45,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bluetooth
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudQueue
+import androidx.compose.material.icons.filled.ElectricMoped
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -60,13 +63,15 @@ import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -217,6 +222,21 @@ fun DashboardScreen(
         )
     }
 
+    if (carMenuExpanded) {
+        GarageCarSwitcherSheet(
+            cars = state.cars,
+            activeCarId = state.activeCar?.carId ?: status?.carId,
+            fallbackTitle = cleanTitle,
+            isRefreshing = state.isRefreshing,
+            onRefresh = onRefresh,
+            onSelectCar = { car ->
+                carMenuExpanded = false
+                onSelectCar(car)
+            },
+            onDismiss = { carMenuExpanded = false }
+        )
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -235,14 +255,30 @@ fun DashboardScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = cleanTitle,
-                    style = LingDongType.ScreenTitle,
-                    color = colors.textPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { carMenuExpanded = true }
+                        .padding(vertical = 2.dp, horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = cleanTitle,
+                        style = LingDongType.ScreenTitle,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Icon(
+                        imageVector = Icons.Default.KeyboardArrowDown,
+                        contentDescription = "切换车辆",
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
 
                 Row(
                     modifier = Modifier.wrapContentWidth(),
@@ -251,7 +287,7 @@ fun DashboardScreen(
                 ) {
                     BreathingOnlinePill(online = status?.online == true)
 
-                    Box {
+                    if (state.cars.size > 1) {
                         Surface(
                             modifier = Modifier
                                 .size(34.dp)
@@ -268,56 +304,6 @@ fun DashboardScreen(
                                     tint = colors.textSecondary,
                                     modifier = Modifier.size(17.dp)
                                 )
-                            }
-                        }
-                        DropdownMenu(
-                            expanded = carMenuExpanded,
-                            onDismissRequest = { carMenuExpanded = false }
-                        ) {
-                            if (state.cars.isEmpty()) {
-                                DropdownMenuItem(
-                                    text = { Text(cleanTitle, maxLines = 1) },
-                                    onClick = { carMenuExpanded = false }
-                                )
-                            } else {
-                                val activeCarId = state.activeCar?.carId ?: status?.carId
-                                state.cars.forEach { car ->
-                                    val isCurrent = car.carId.isNotBlank() && car.carId == activeCarId
-                                    val roleTag = if (car.shareCarFlag) "分享车" else "自有车"
-                                    val tagColor = if (car.shareCarFlag) colors.warning else colors.accentElectric
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Text(
-                                                    text = trimRedundantVehicleSuffix(car.displayName),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                                    color = if (isCurrent) colors.accentElectric else colors.textPrimary,
-                                                    modifier = Modifier.weight(1f, fill = false)
-                                                )
-                                                Surface(
-                                                    shape = RoundedCornerShape(6.dp),
-                                                    color = tagColor.copy(alpha = 0.14f)
-                                                ) {
-                                                    Text(
-                                                        text = roleTag,
-                                                        style = LingDongType.Caption,
-                                                        color = tagColor,
-                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            carMenuExpanded = false
-                                            onSelectCar(car)
-                                        }
-                                    )
-                                }
                             }
                         }
                     }
@@ -1378,6 +1364,247 @@ private fun BreathingOnlinePill(online: Boolean) {
                 maxLines = 1,
                 softWrap = false
             )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GarageCarSwitcherSheet(
+    cars: List<UserCar>,
+    activeCarId: String?,
+    fallbackTitle: String,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit,
+    onSelectCar: (UserCar) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalLingDongColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.bgSurface,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "我的车库",
+                        style = LingDongType.ScreenTitle,
+                        color = colors.textPrimary
+                    )
+                    Text(
+                        text = if (cars.isNotEmpty()) "共 ${cars.size} 辆 · 点击切换当前车辆" else "当前车辆：$fallbackTitle",
+                        style = LingDongType.Caption,
+                        color = colors.textSecondary
+                    )
+                }
+                Surface(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .clickable(enabled = !isRefreshing, onClick = onRefresh),
+                    shape = CircleShape,
+                    color = colors.bgSurfaceElevated,
+                    border = BorderStroke(1.dp, colors.borderSubtle)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        if (isRefreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accentElectric
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = "刷新车库",
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (cars.isEmpty()) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onDismiss),
+                    shape = RoundedCornerShape(20.dp),
+                    color = colors.bgSurfaceElevated,
+                    border = BorderStroke(1.dp, colors.borderSubtle)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ElectricMoped,
+                            contentDescription = null,
+                            tint = colors.accentElectric,
+                            modifier = Modifier.size(28.dp)
+                        )
+                        Text(
+                            text = fallbackTitle,
+                            style = LingDongType.CardTitle,
+                            color = colors.textPrimary
+                        )
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    cars.forEach { car ->
+                        val isCurrent = car.carId.isNotBlank() && car.carId == activeCarId
+                        val roleTag = if (car.shareCarFlag) "分享车" else "自有车"
+                        val roleColor = if (car.shareCarFlag) colors.warning else colors.accentElectric
+                        val onlineColor = if (car.online) colors.accentElectric else colors.textTertiary
+
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(20.dp))
+                                .clickable { onSelectCar(car) },
+                            shape = RoundedCornerShape(20.dp),
+                            color = if (isCurrent) colors.accentElectric.copy(alpha = 0.08f) else colors.bgSurfaceElevated,
+                            border = BorderStroke(
+                                width = if (isCurrent) 1.5.dp else 1.dp,
+                                color = if (isCurrent) colors.accentElectric.copy(alpha = 0.65f) else colors.borderSubtle
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                // 车辆缩略图
+                                Surface(
+                                    modifier = Modifier.size(width = 64.dp, height = 48.dp),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = colors.bgSurface,
+                                    border = BorderStroke(1.dp, colors.borderSubtle)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        if (!car.carPhoto.isNullOrBlank()) {
+                                            SubcomposeAsyncImage(
+                                                model = car.carPhoto,
+                                                contentDescription = car.displayName,
+                                                contentScale = ContentScale.Fit,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .padding(4.dp),
+                                                error = {
+                                                    Icon(
+                                                        imageVector = Icons.Default.ElectricMoped,
+                                                        contentDescription = null,
+                                                        tint = colors.textSecondary,
+                                                        modifier = Modifier.size(24.dp)
+                                                    )
+                                                }
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.ElectricMoped,
+                                                contentDescription = null,
+                                                tint = if (isCurrent) colors.accentElectric else colors.textSecondary,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // 车名 + 标签 + 在线态
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text(
+                                        text = trimRedundantVehicleSuffix(car.displayName),
+                                        style = LingDongType.CardTitle,
+                                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = roleColor.copy(alpha = 0.14f)
+                                        ) {
+                                            Text(
+                                                text = roleTag,
+                                                style = LingDongType.Caption,
+                                                color = roleColor,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(onlineColor)
+                                            )
+                                            Text(
+                                                text = if (car.online) "在线" else "离线",
+                                                style = LingDongType.Caption,
+                                                color = if (car.online) colors.textSecondary else colors.textTertiary
+                                            )
+                                        }
+                                    }
+                                }
+
+                                // 选中指示
+                                if (isCurrent) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = "当前车辆",
+                                        tint = colors.accentElectric,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.ChevronRight,
+                                        contentDescription = "切换到此车",
+                                        tint = colors.textTertiary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
