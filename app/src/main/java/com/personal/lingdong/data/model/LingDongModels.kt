@@ -113,8 +113,14 @@ data class CarStatus(
     val hasPasswordInfo: Boolean = false,
     val blePasswordMain: String? = null,
     val blePasswordChild: String? = null,
+    val blePasswordChildren: List<String> = emptyList(),
+    val carUserId: String? = null,
     val shareCarFlag: Boolean = false
-)
+) {
+    /** 当前车辆是否具备完整的云端 MQTT 通道参数（不含 mqHost/mqPort/mqUsername 时严禁回退或建连云端） */
+    val supportsCloudMqtt: Boolean
+        get() = !mqHost.isNullOrBlank() && (mqPort ?: 0) > 0 && !mqUsername.isNullOrBlank()
+}
 
 data class BatteryInfo(
     val healthScore: Int?,
@@ -320,6 +326,17 @@ enum class BleProtocolType(val key: String, val label: String) {
     }
 }
 
+enum class ControlChannelMode(val key: String, val label: String, val desc: String) {
+    AUTO_BLE_FIRST("auto_ble_first", "自动（蓝牙优先）", "优先蓝牙直连，失败时仅在车辆支持云端时回退 MQTT"),
+    BLE_ONLY("ble_only", "纯蓝牙（BLE）", "仅走蓝牙直连与自动控车，不连接、不回退云端 MQTT"),
+    MQTT_ONLY("mqtt_only", "纯云端（MQTT）", "仅走云端 MQTT 通道，需要车辆具备有效云端参数");
+
+    companion object {
+        fun fromKey(key: String?): ControlChannelMode =
+            entries.firstOrNull { it.key == key } ?: AUTO_BLE_FIRST
+    }
+}
+
 enum class ShortcutChannel(val key: String, val label: String) {
     CLOUD("cloud", "云控通道"),
     BLE("ble", "蓝牙近场");
@@ -341,6 +358,7 @@ data class CachedVehicleProfile(
     val detectedBleProtocolKey: String? = null,
     val detectedFromGatt: Boolean = false,
     val manualBleProtocolKey: String? = null,
+    val controlChannelModeKey: String? = null,
     val bleMac: String? = null,
     val bleName: String? = null,
     val mqHost: String? = null,
@@ -418,7 +436,8 @@ data class BleSettings(
     val manualProtocolOverride: BleProtocolType? = null,
     val pairedDeviceName: String? = null,
     val pairedDeviceMac: String? = null,
-    val bleMacAutoSynced: Boolean = false
+    val bleMacAutoSynced: Boolean = false,
+    val controlChannelMode: ControlChannelMode = ControlChannelMode.AUTO_BLE_FIRST
 ) {
     val effectiveProtocol: BleProtocolType
         get() = manualProtocolOverride ?: detectedProtocol ?: protocol

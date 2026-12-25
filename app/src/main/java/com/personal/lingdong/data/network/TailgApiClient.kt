@@ -196,6 +196,19 @@ class TailgApiClient(
                 ?: obj.strOrNull("brokerHost")
             val parsedHostAndPort = parseHostPort(rawMqHost, obj.intOrNull("mqPort") ?: obj.intOrNull("mqttPort"))
 
+            val parsedPw = parsePasswordInfo(obj["passwordInfo"])
+            val carUserId = obj.strOrNull("userId")?.takeIf { it.isNotBlank() }
+            val existingLoginUid = credentialStore.uid?.takeIf { it.isNotBlank() }
+            val rawLink = obj.strOrNull("linkCode")?.trim()?.takeIf { it.isNotBlank() }
+            val mainLong = parsedPw.main?.toLongOrNull()
+            val mainFitsU32 = mainLong != null && mainLong in 0L..0xFFFFFFFFL
+            val linkIsDec = rawLink?.toLongOrNull() != null
+            val linkIsHex8 = rawLink != null && rawLink.length == 8 && rawLink.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+            DiagnosticLogger.log(
+                DiagCategory.BLE,
+                "carStatus pwInfoMeta type=${parsedPw.rawType} keys=[${parsedPw.keys.joinToString(",")}] hasMain=${!parsedPw.main.isNullOrBlank()} mainDecimal=${mainLong != null} mainFitsU32=$mainFitsU32 childCount=${parsedPw.children.size} shareCar=${obj.boolOrFalse("shareCarFlag")} hasLink=${rawLink != null} linkLen=${rawLink?.length ?: 0} linkDec=$linkIsDec linkHex8=$linkIsHex8 loginUidSet=${existingLoginUid != null} carUidSet=${carUserId != null} uidMatch=${existingLoginUid != null && carUserId != null && existingLoginUid == carUserId}"
+            )
+
             val status = CarStatus(
                 carId = obj.strOrNull("carId").orEmpty(),
                 carName = obj.strOrNull("carName") ?: obj.strOrNull("carNickName") ?: "我的台铃电动车",
@@ -232,18 +245,18 @@ class TailgApiClient(
                     }
                 },
                 linkCode = obj.strOrNull("linkCode")?.takeIf { it.isNotBlank() },
-                hasPasswordInfo = when (val pw = obj["passwordInfo"]) {
-                    is JsonObject -> pw.isNotEmpty()
-                    is JsonPrimitive -> pw.content.isNotBlank() && pw.content != "null"
-                    else -> false
-                },
-                blePasswordMain = (obj["passwordInfo"] as? JsonObject)?.strOrNull("main")?.takeIf { it.isNotBlank() },
-                blePasswordChild = ((obj["passwordInfo"] as? JsonObject)?.get("children") as? JsonArray)
-                    ?.firstNotNullOfOrNull { el -> (el as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() && it != "null" } },
+                hasPasswordInfo = parsedPw.hasAny,
+                blePasswordMain = parsedPw.main,
+                blePasswordChild = parsedPw.children.firstOrNull(),
+                blePasswordChildren = parsedPw.children,
+                carUserId = carUserId,
                 shareCarFlag = obj.boolOrFalse("shareCarFlag")
             )
             credentialStore.saveCarStatusMetadata(status)
-            obj.strOrNull("userId")?.takeIf { it.isNotBlank() }?.let { credentialStore.uid = it }
+            // 仅当登录态 uid 为空时才用 carStatus.userId 回填，避免共享车覆盖当前登录用户 uid
+            if (credentialStore.uid.isNullOrBlank() && !carUserId.isNullOrBlank()) {
+                credentialStore.uid = carUserId
+            }
             obj.strOrNull("iccid")?.takeIf { it.isNotBlank() }?.let { credentialStore.iccid = it }
             obj.strOrNull("iccId")?.takeIf { it.isNotBlank() }?.let { credentialStore.iccid = it }
             ApiResult.Success(status)
@@ -1138,6 +1151,72 @@ class TailgApiClient(
         val month = cal.get(Calendar.MONTH) + 1
         val weekOfMonth = cal.get(Calendar.WEEK_OF_MONTH).coerceAtLeast(1)
         return String.format(Locale.US, "%04d%02d%02d", year, month, weekOfMonth)
+    }
+
+    private data class ParsedPasswordInfo(
+        val rawType: String,
+        val keys: List<String>,
+        val main: String?,
+        val children: List<String>,
+        val hasAny: Boolean
+    )
+
+    private fun parsePasswordInfo(el: JsonElement?): ParsedPasswordInfo {
+        if (el == null || el is JsonNull) {
+            return ParsedPasswordInfo("Null", emptyList(), null, emptyList(), false)
+        }
+        fun extractFromObject(obj: JsonObject, rawType: String): ParsedPasswordInfo {
+            val keys = obj.keys.toList()
+            val main = obj.strOrNull("main")
+                ?: obj.strOrNull("Main")
+                ?: obj.strOrNull("mainPassword")
+                ?: obj.strOrNull("password")
+            val childrenEl = obj["children"] ?: obj["Children"] ?: obj["childPasswords"] ?: obj["child"]
+            val children = when (childrenEl) {
+                is JsonArray -> childrenEl.mapNotNull { item ->
+                    when (item) {
+                        is JsonPrimitive -> item.content.trim().takeIf { it.isNotBlank() && it != "null" }
+                        is JsonObject -> (item.strOrNull("password") ?: item.strOrNull("value") ?: item.strOrNull("pwd"))?.trim()?.takeIf { it.isNotBlank() }
+                        else -> null
+                    }
+                }
+                is JsonPrimitive -> listOfNotNull(childrenEl.content.trim().takeIf { it.isNotBlank() && it != "null" })
+                else -> emptyList()
+            }
+            val cleanMain = main?.trim()?.takeIf { it.isNotBlank() }
+            return ParsedPasswordInfo(
+                rawType = rawType,
+                keys = keys,
+                main = cleanMain,
+                children = children,
+                hasAny = obj.isNotEmpty() || cleanMain != null || children.isNotEmpty()
+            )
+        }
+
+        return when (el) {
+            is JsonObject -> extractFromObject(el, "Obj")
+            is JsonPrimitive -> {
+                val raw = el.content.trim()
+                if (raw.isBlank() || raw.equals("null", ignoreCase = true)) {
+                    ParsedPasswordInfo("EmptyStr", emptyList(), null, emptyList(), false)
+                } else if (raw.startsWith("{")) {
+                    val nested = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+                    if (nested != null) {
+                        extractFromObject(nested, "JsonStr")
+                    } else {
+                        ParsedPasswordInfo("Str", emptyList(), raw, emptyList(), true)
+                    }
+                } else {
+                    ParsedPasswordInfo("Str", emptyList(), raw, emptyList(), true)
+                }
+            }
+            is JsonArray -> {
+                val list = el.mapNotNull { item ->
+                    (item as? JsonPrimitive)?.content?.trim()?.takeIf { it.isNotBlank() && it != "null" }
+                }
+                ParsedPasswordInfo("Arr(${el.size})", emptyList(), list.firstOrNull(), list.drop(1), list.isNotEmpty())
+            }
+        }
     }
 
     private fun logResponseSchema(path: String, data: JsonElement?) {

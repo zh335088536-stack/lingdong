@@ -64,6 +64,12 @@ data class MqttChannelState(
  *   严禁 trust-all 跳过校验，且绝不影响全局 HTTPS/OkHttp 校验策略。
  * - 使用互斥锁 + connecting 防重入 + 连接代数校验，杜绝并发建连产生双实例。
  */
+data class MqttStatusSnapshot(
+    val arrivalMs: Long = 0L,
+    val acc: Boolean? = null,
+    val defenceStatus: Boolean? = null
+)
+
 class TailgMqttManager(
     context: Context,
     onStatusMessage: (topic: String, payload: String) -> Unit = { _, _ -> },
@@ -75,6 +81,9 @@ class TailgMqttManager(
 
     private val _lastStatusArrivalMs = MutableStateFlow(0L)
     val lastStatusArrivalMs: StateFlow<Long> = _lastStatusArrivalMs.asStateFlow()
+
+    private val _lastStatusSnapshot = MutableStateFlow(MqttStatusSnapshot())
+    val lastStatusSnapshot: StateFlow<MqttStatusSnapshot> = _lastStatusSnapshot.asStateFlow()
 
     @Volatile
     private var statusMessageListener: (topic: String, payload: String) -> Unit = onStatusMessage
@@ -242,18 +251,29 @@ class TailgMqttManager(
                 override fun messageArrived(topic: String?, message: MqttMessage?) {
                     if (connectionGeneration.get() != gen) return
                     val payload = message?.payload?.toString(Charsets.UTF_8).orEmpty()
+                    var parsedAcc: Boolean? = null
+                    var parsedDefence: Boolean? = null
                     val safeKeys = runCatching {
                         val obj = org.json.JSONObject(payload)
+                        parsedAcc = parseLooseBoolean(obj.opt("ACC")) ?: parseLooseBoolean(obj.opt("acc"))
+                        parsedDefence = parseLooseBoolean(obj.opt("defenceStatus"))
                         obj.keys().asSequence().take(16).joinToString(",")
                     }.getOrDefault("non-json")
+                    val topicStr = topic.orEmpty()
+                    if (topicStr.startsWith("S_APP/STATUS")) {
+                        val now = System.currentTimeMillis()
+                        _lastStatusSnapshot.value = MqttStatusSnapshot(
+                            arrivalMs = now,
+                            acc = parsedAcc,
+                            defenceStatus = parsedDefence
+                        )
+                        _lastStatusArrivalMs.value = now
+                    }
                     DiagnosticLogger.log(
                         DiagCategory.MQTT,
-                        "messageArrived topicPrefix=${topic.orEmpty().substringBeforeLast('/')} bytes=${payload.length} keys=[$safeKeys]"
+                        "messageArrived topicPrefix=${topicStr.substringBeforeLast('/')} bytes=${payload.length} acc=$parsedAcc defence=$parsedDefence keys=[$safeKeys]"
                     )
-                    if (topic.orEmpty().startsWith("S_APP/STATUS")) {
-                        _lastStatusArrivalMs.value = System.currentTimeMillis()
-                    }
-                    statusMessageListener(topic.orEmpty(), payload)
+                    statusMessageListener(topicStr, payload)
                 }
 
                 override fun deliveryComplete(token: IMqttDeliveryToken?) = Unit
@@ -389,6 +409,17 @@ class TailgMqttManager(
         val normalized = host.lowercase(Locale.US)
         return port == DEFAULT_TLS_PORT &&
             (normalized == "tailgdd.com" || normalized.endsWith(".tailgdd.com"))
+    }
+
+    private fun parseLooseBoolean(raw: Any?): Boolean? = when (raw) {
+        is Boolean -> raw
+        is Number -> raw.toInt() != 0
+        is String -> when (raw.trim().lowercase(Locale.US)) {
+            "true", "1", "yes", "on" -> true
+            "false", "0", "no", "off" -> false
+            else -> null
+        }
+        else -> null
     }
 
     private fun normalizeHost(raw: String?): String? {

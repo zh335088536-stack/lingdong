@@ -143,6 +143,7 @@ fun VehicleSettingsScreen(
     if (showBleSheet) {
         BleSettingsSheet(
             settings = state.bleSettings,
+            carSupportsCloudMqtt = state.currentCarSupportsCloudMqtt,
             scanState = bleScanState,
             onUpdateSettings = onUpdateBleSettings,
             onStartScan = onStartBleScan,

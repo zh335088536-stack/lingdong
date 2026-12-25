@@ -221,15 +221,71 @@ object BleProtocolCodec {
         }
     }
 
-    fun buildQgjLoginFrame(variant: QgjVariant, passwordDecimal: String, uidDecimal: String): ByteArray? {
-        val cleanPw = passwordDecimal.trim()
-        val pwVal = (cleanPw.toLongOrNull() ?: cleanPw.toLongOrNull(16))?.toInt() ?: return null
+    enum class QgjAuthEncoding(val tag: String) {
+        U32_BE_UID_BE("u32be"),
+        U32_LE_UID_LE("u32le"),
+        U32_LE_UID_BE("u32le_uidbe"),
+        U32_BE_UID_ZERO("u32be_uid0"),
+        BCD4_UID_BE("bcd"),
+        HEX4_UID_BE("hex4_uidbe"),
+        ASCII4_UID_BE("ascii4_uidbe")
+    }
+
+    fun buildQgjLoginFrame(
+        variant: QgjVariant,
+        passwordRaw: String,
+        uidDecimal: String,
+        encoding: QgjAuthEncoding = QgjAuthEncoding.U32_BE_UID_BE
+    ): ByteArray? {
+        val cleanPw = passwordRaw.trim()
+        if (cleanPw.isBlank()) return null
+
+        val pwBytes: ByteArray = when (encoding) {
+            QgjAuthEncoding.U32_BE_UID_BE,
+            QgjAuthEncoding.U32_BE_UID_ZERO -> {
+                val pwVal = cleanPw.toLongOrNull()?.toInt() ?: return null
+                int32Be(pwVal)
+            }
+            QgjAuthEncoding.U32_LE_UID_LE,
+            QgjAuthEncoding.U32_LE_UID_BE -> {
+                val pwVal = cleanPw.toLongOrNull()?.toInt() ?: return null
+                int32Le(pwVal)
+            }
+            QgjAuthEncoding.BCD4_UID_BE -> {
+                if (!cleanPw.all { it.isDigit() }) return null
+                val digits8 = cleanPw.takeLast(8).padStart(8, '0')
+                ByteArray(4) { i ->
+                    val hi = digits8[i * 2] - '0'
+                    val lo = digits8[i * 2 + 1] - '0'
+                    ((hi shl 4) or lo).toByte()
+                }
+            }
+            QgjAuthEncoding.HEX4_UID_BE -> {
+                val hex = cleanPw.removePrefix("0x").removePrefix("0X")
+                if (hex.length != 8 || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) return null
+                ByteArray(4) { i -> hex.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
+            }
+            QgjAuthEncoding.ASCII4_UID_BE -> {
+                val raw = cleanPw.toByteArray(Charsets.US_ASCII)
+                ByteArray(4) { i -> if (i < raw.size) raw[i] else 0 }
+            }
+        }
+
         val payload = if (variant == QgjVariant.V1) {
-            int32Be(pwVal)
+            pwBytes
         } else {
-            val cleanUid = uidDecimal.trim()
-            val uidVal = (cleanUid.toLongOrNull() ?: cleanUid.toLongOrNull(16))?.toInt() ?: return null
-            int32Be(pwVal) + int32Be(uidVal)
+            val uidBytes = when (encoding) {
+                QgjAuthEncoding.U32_BE_UID_ZERO -> int32Be(0)
+                QgjAuthEncoding.U32_LE_UID_LE -> {
+                    val uidVal = uidDecimal.trim().toLongOrNull()?.toInt() ?: return null
+                    int32Le(uidVal)
+                }
+                else -> {
+                    val uidVal = uidDecimal.trim().toLongOrNull()?.toInt() ?: return null
+                    int32Be(uidVal)
+                }
+            }
+            pwBytes + uidBytes
         }
         val cmdId = if (variant == QgjVariant.V2) QGJ_CMD_V2_LOGIN else QGJ_CMD_V1_LOGIN
         return buildQgjFrame(variant, cmdId, payload)
@@ -270,11 +326,33 @@ object BleProtocolCodec {
     fun isQgjStatusOk(payload: ByteArray): Boolean =
         payload.isNotEmpty() && (payload[0].toInt() and 0xFF) == 1
 
+    /**
+     * 仅提取单字节回包状态码（脱敏日志用，绝不暴露任何密钥或原始鉴权帧）。
+     * 按 Kuyi/TL-key 协议：0x01 表示成功，0x00 表示失败/拒绝。
+     */
+    fun formatQgjAckByte(payload: ByteArray?): String {
+        if (payload == null || payload.isEmpty()) return "none"
+        val code = payload[0].toInt() and 0xFF
+        val label = when (code) {
+            1 -> "OK"
+            0 -> "REJECTED"
+            else -> "CODE_$code"
+        }
+        return String.format(Locale.US, "0x%02X(%d:%s)", code, code, label)
+    }
+
     private fun int32Be(value: Int): ByteArray = byteArrayOf(
         (value ushr 24).toByte(),
         (value ushr 16).toByte(),
         (value ushr 8).toByte(),
         value.toByte()
+    )
+
+    private fun int32Le(value: Int): ByteArray = byteArrayOf(
+        value.toByte(),
+        (value ushr 8).toByte(),
+        (value ushr 16).toByte(),
+        (value ushr 24).toByte()
     )
 
     fun buildCommandFrame(protocol: BleProtocolType, command: VehicleCommand): ByteArray {

@@ -41,6 +41,7 @@ import com.personal.lingdong.data.model.ApiResult
 import com.personal.lingdong.data.model.BleLeaveAction
 import com.personal.lingdong.data.model.BleSettings
 import com.personal.lingdong.data.model.CarStatus
+import com.personal.lingdong.data.model.ControlChannelMode
 import com.personal.lingdong.data.model.ControlLogEntry
 import com.personal.lingdong.data.model.VehicleCommand
 import com.personal.lingdong.data.model.normalizeBleMac
@@ -55,6 +56,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -620,9 +622,10 @@ class BleAutoControlService : Service() {
     private fun handleCharacteristicNotify(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
         val charPrefix = BleProtocolCodec.shortUuidPrefix(characteristic.uuid)
         val parsed = BleProtocolCodec.parseQgjFrame(value)
+        val ackByte = BleProtocolCodec.formatQgjAckByte(parsed?.payload)
         DiagnosticLogger.log(
             DiagCategory.BLE,
-            "source=AUTO_BLE onCharacteristicChanged charPrefix=$charPrefix notifyBytes=${value.size} parsedCmd=${parsed?.commandId ?: -1} payloadBytes=${parsed?.payload?.size ?: 0} errCode=${parsed?.errorCode ?: 0}"
+            "source=AUTO_BLE onCharacteristicChanged charPrefix=$charPrefix notifyBytes=${value.size} parsedCmd=${parsed?.commandId ?: -1} payloadBytes=${parsed?.payload?.size ?: 0} ackByte=$ackByte errCode=${parsed?.errorCode ?: 0}"
         )
         val pending = pendingQgjAck
         if (pending != null && parsed != null && parsed.matches(pending.variant, pending.expectedCmdId)) {
@@ -697,47 +700,78 @@ class BleAutoControlService : Service() {
     ): Boolean {
         if (isQgjAuthenticated) return true
         val store = (application as LingDongApp).credentialStore
-        val password = store.resolveQgjBlePassword()
-        val uid = store.uid.orEmpty()
-        if (password.isNullOrBlank() || (variant == BleProtocolCodec.QgjVariant.V2 && uid.isBlank())) {
+        val requireUid = variant == BleProtocolCodec.QgjVariant.V2
+        val candidates = store.resolveQgjAuthCandidates(requireUid = requireUid)
+        if (candidates.isEmpty()) {
             DiagnosticLogger.log(
                 DiagCategory.BLE,
-                "source=AUTO_BLE qgj auth skipped variant=$variant passwordPresent=${!password.isNullOrBlank()} uidPresent=${uid.isNotBlank()}"
+                "source=AUTO_BLE qgj auth skipped variant=$variant candidates=0 hasMain=${!store.blePasswordMain.isNullOrBlank()} childCount=${store.blePasswordChildren.size} loginUidSet=${!store.uid.isNullOrBlank()} carUidSet=${!store.carUserId.isNullOrBlank()}"
             )
             return false
         }
-        val loginFrame = BleProtocolCodec.buildQgjLoginFrame(variant, password, uid)
-        if (loginFrame == null) {
-            DiagnosticLogger.log(
-                DiagCategory.BLE,
-                "source=AUTO_BLE qgj auth frame build failed variant=$variant"
-            )
-            return false
-        }
+
         val expectedCmdId = if (variant == BleProtocolCodec.QgjVariant.V2) {
             BleProtocolCodec.QGJ_CMD_V2_LOGIN
         } else {
             BleProtocolCodec.QGJ_CMD_V1_LOGIN
         }
-        val (writeOk, ackFrame) = writeAndAwaitQgjFrameLocked(
-            gatt = gatt,
-            variant = variant,
-            txChar = txChar,
-            frame = loginFrame,
-            expectedCmdId = expectedCmdId,
-            cmdTag = "qgj_auth"
-        )
-        val authOk = writeOk &&
-            ackFrame != null &&
-            ackFrame.errorCode == null &&
-            BleProtocolCodec.isQgjStatusOk(ackFrame.payload)
-        isQgjAuthenticated = authOk
+
+        // 按实际编码后的帧字节去重，避免重复向车机写入完全相同的鉴权报文
+        val builtAttempts = mutableListOf<Pair<com.personal.lingdong.data.SecureCredentialStore.QgjAuthCandidate, ByteArray>>()
+        val seenFrames = mutableSetOf<String>()
+        for (cand in candidates) {
+            val frame = BleProtocolCodec.buildQgjLoginFrame(variant, cand.password, cand.uid, cand.encoding) ?: continue
+            val frameKey = frame.joinToString(",") { (it.toInt() and 0xFF).toString() }
+            if (seenFrames.add(frameKey)) {
+                builtAttempts.add(cand to frame)
+            }
+        }
+        if (builtAttempts.isEmpty()) {
+            DiagnosticLogger.log(
+                DiagCategory.BLE,
+                "source=AUTO_BLE qgj auth skipped variant=$variant buildableAttempts=0"
+            )
+            return false
+        }
+
+        for ((idx, pair) in builtAttempts.withIndex()) {
+            val (cand, loginFrame) = pair
+            val (writeOk, ackFrame) = writeAndAwaitQgjFrameLocked(
+                gatt = gatt,
+                variant = variant,
+                txChar = txChar,
+                frame = loginFrame,
+                expectedCmdId = expectedCmdId,
+                cmdTag = "qgj_auth_${cand.strategyKey}"
+            )
+            val ackByte = BleProtocolCodec.formatQgjAckByte(ackFrame?.payload)
+            val authOk = writeOk &&
+                ackFrame != null &&
+                ackFrame.errorCode == null &&
+                BleProtocolCodec.isQgjStatusOk(ackFrame.payload)
+            DiagnosticLogger.log(
+                DiagCategory.BLE,
+                "source=AUTO_BLE qgj auth result variant=$variant attempt=${idx + 1}/${builtAttempts.size} strategy=${cand.strategyKey} pwSrc=${cand.pwSource} pwLen=${cand.password.length} uidSrc=${cand.uidSource} uidLen=${cand.uid.length} payloadLen=${loginFrame.size - 6} writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} ackByte=$ackByte errCode=${ackFrame?.errorCode ?: 0} authOk=$authOk"
+            )
+            if (authOk) {
+                store.saveQgjAuthStrategyForCar(store.carId, cand.strategyKey)
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE qgj auth strategy cached strategy=${cand.strategyKey}"
+                )
+                isQgjAuthenticated = true
+                updateLiveGattState()
+                return true
+            }
+            // 若写入失败或未收到车机回包，说明链路异常，不再继续重试其它候选
+            if (!writeOk || ackFrame == null) {
+                break
+            }
+        }
+
+        isQgjAuthenticated = false
         updateLiveGattState()
-        DiagnosticLogger.log(
-            DiagCategory.BLE,
-            "source=AUTO_BLE qgj auth result variant=$variant writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} errCode=${ackFrame?.errorCode ?: 0} authOk=$authOk"
-        )
-        return authOk
+        return false
     }
 
     @SuppressLint("MissingPermission")
@@ -898,11 +932,17 @@ class BleAutoControlService : Service() {
                 }
             }
 
+            val ackByte = BleProtocolCodec.formatQgjAckByte(ackFrame?.payload)
             val ackStatusOk = ackFrame?.let { it.errorCode == null && BleProtocolCodec.isQgjStatusOk(it.payload) }
-            val finalOk = writeOk && (ackStatusOk ?: true)
+            // QGJ-V2 必须收到车机回执且状态字节为 0x01；QGJ-V1 为 no-reply 命令，写入成功即视为下发
+            val finalOk = if (variant == BleProtocolCodec.QgjVariant.V2) {
+                writeOk && (ackStatusOk == true)
+            } else {
+                writeOk && (ackStatusOk ?: true)
+            }
             DiagnosticLogger.log(
                 DiagCategory.BLE,
-                "source=AUTO_BLE bleCommandResult channel=BLE variant=$variant cmd=${command.commandKey} writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} errCode=${ackFrame?.errorCode ?: 0} success=$finalOk"
+                "source=AUTO_BLE bleCommandResult channel=BLE variant=$variant cmd=${command.commandKey} writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} ackByte=$ackByte errCode=${ackFrame?.errorCode ?: 0} success=$finalOk"
             )
             BleCommandResult(
                 success = finalOk,
@@ -926,6 +966,24 @@ class BleAutoControlService : Service() {
         val store = app.credentialStore
         val mqtt = app.mqttManager
 
+        val channelMode = store.loadBleSettings().controlChannelMode
+        if (channelMode == ControlChannelMode.BLE_ONLY) {
+            DiagnosticLogger.log(DiagCategory.MQTT, "source=AUTO_BLE globalMqtt aborted: controlChannelMode=ble_only")
+            return false
+        }
+
+        val mqHost = status?.mqHost?.takeIf { it.isNotBlank() } ?: store.mqHost
+        val mqPort = status?.mqPort?.takeIf { it > 0 } ?: store.mqPort
+        val mqUsername = status?.mqUsername?.takeIf { it.isNotBlank() } ?: store.mqUsername
+        if (mqHost.isNullOrBlank() || (mqPort ?: 0) <= 0 || mqUsername.isNullOrBlank()) {
+            DiagnosticLogger.log(
+                DiagCategory.MQTT,
+                "source=AUTO_BLE globalMqtt aborted: current car lacks mqHost/mqPort/mqUsername (hasHost=${!mqHost.isNullOrBlank()} hasPort=${(mqPort ?: 0) > 0} hasUser=${!mqUsername.isNullOrBlank()})"
+            )
+            mqtt.disconnect()
+            return false
+        }
+
         val imei = status?.imei?.takeIf { it.isNotBlank() } ?: store.imei
         val imeiGps = status?.imeiGps?.takeIf { it.isNotBlank() } ?: store.imeiGps
         if (imeiGps.isNullOrBlank() && imei.isNullOrBlank()) {
@@ -935,9 +993,9 @@ class BleAutoControlService : Service() {
 
         if (mqtt.state.value.state != MqttConnectionState.CONNECTED) {
             mqtt.connect(
-                host = status?.mqHost ?: store.mqHost,
-                port = status?.mqPort ?: store.mqPort,
-                username = status?.mqUsername ?: store.mqUsername,
+                host = mqHost,
+                port = mqPort,
+                username = mqUsername,
                 password = status?.mqPassword ?: store.mqPassword,
                 imei = imei,
                 imeiGps = imeiGps,
@@ -956,7 +1014,8 @@ class BleAutoControlService : Service() {
             }
         }
 
-        val beforeStatusMs = mqtt.lastStatusArrivalMs.value
+        val beforeSnap = mqtt.lastStatusSnapshot.value
+        val beforeStatusMs = beforeSnap.arrivalMs
         var sentCount = 0
         for ((index, cmd) in commands.withIndex()) {
             val sendDeferred = CompletableDeferred<Boolean>()
@@ -969,16 +1028,15 @@ class BleAutoControlService : Service() {
         }
 
         if (sentCount > 0) {
-            // 等待 S_APP/STATUS 回执（最长 5 秒），保持全局 MQTT 长连接不关闭
+            // 使用 StateFlow.first 即时响应 S_APP/STATUS 到达（修复 200ms 轮询边界漏判），保持全局 MQTT 长连接不关闭
             val receiptArrived = withTimeoutOrNull(MQTT_RECEIPT_WAIT_MS) {
-                while (mqtt.lastStatusArrivalMs.value <= beforeStatusMs) {
-                    delay(200L)
-                }
+                mqtt.lastStatusArrivalMs.first { it > beforeStatusMs }
                 true
             } ?: false
+            val afterSnap = mqtt.lastStatusSnapshot.value
             DiagnosticLogger.log(
                 DiagCategory.MQTT,
-                "source=AUTO_BLE globalMqtt fallback sent=$sentCount/${commands.size} receiptArrived=$receiptArrived keepAlive=true"
+                "source=AUTO_BLE globalMqtt fallback sent=$sentCount/${commands.size} receiptArrived=$receiptArrived beforeAcc=${beforeSnap.acc} afterAcc=${afterSnap.acc} beforeDef=${beforeSnap.defenceStatus} afterDef=${afterSnap.defenceStatus} accChanged=${beforeSnap.acc != afterSnap.acc} defChanged=${beforeSnap.defenceStatus != afterSnap.defenceStatus} keepAlive=true"
             )
         }
         return sentCount > 0
@@ -1086,32 +1144,51 @@ class BleAutoControlService : Service() {
                 if (actionsToRun.isEmpty()) return@launch
 
                 val effectiveProto = settings.effectiveProtocol
+                val channelMode = settings.controlChannelMode
+                val carSupportsMqtt = status?.supportsCloudMqtt ?: store.currentCarSupportsCloudMqtt()
                 val failedForCloudFallback = mutableListOf<VehicleCommand>()
                 var bleSuccessCount = 0
+                var lastBleFailureReason: String? = null
 
-                if (isBleCommandReady()) {
-                    for ((idx, cmd) in actionsToRun.withIndex()) {
-                        val bleRes = sendBleCommand(cmd)
-                        if (bleRes.success) {
-                            bleSuccessCount++
-                        } else {
-                            failedForCloudFallback.add(cmd)
+                if (channelMode != ControlChannelMode.MQTT_ONLY) {
+                    if (isBleCommandReady()) {
+                        for ((idx, cmd) in actionsToRun.withIndex()) {
+                            val bleRes = sendBleCommand(cmd)
+                            if (bleRes.success) {
+                                bleSuccessCount++
+                            } else {
+                                lastBleFailureReason = bleRes.detail
+                                failedForCloudFallback.add(cmd)
+                            }
+                            if (idx < actionsToRun.lastIndex) {
+                                delay(500L)
+                            }
                         }
-                        if (idx < actionsToRun.lastIndex) {
-                            delay(500L)
-                        }
+                    } else {
+                        lastBleFailureReason = "BLE GATT 未就绪"
+                        failedForCloudFallback.addAll(actionsToRun)
                     }
                 } else {
                     failedForCloudFallback.addAll(actionsToRun)
                 }
 
                 var cloudSent = false
-                if (failedForCloudFallback.isNotEmpty()) {
+                val allowCloudFallback = when (channelMode) {
+                    ControlChannelMode.BLE_ONLY -> false
+                    ControlChannelMode.MQTT_ONLY -> carSupportsMqtt
+                    ControlChannelMode.AUTO_BLE_FIRST -> carSupportsMqtt
+                }
+                if (failedForCloudFallback.isNotEmpty() && allowCloudFallback) {
                     DiagnosticLogger.log(
                         DiagCategory.BLE,
-                        "source=AUTO_BLE BLE unavailable/failed for [${failedForCloudFallback.joinToString("+") { it.commandKey }}], falling back to global MQTT"
+                        "source=AUTO_BLE BLE unavailable/failed for [${failedForCloudFallback.joinToString("+") { it.commandKey }}] mode=${channelMode.key}, falling back to global MQTT"
                     )
                     cloudSent = sendCommandsViaGlobalMqtt(status, failedForCloudFallback)
+                } else if (failedForCloudFallback.isNotEmpty()) {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE MQTT fallback blocked mode=${channelMode.key} carSupportsMqtt=$carSupportsMqtt bleReason=${lastBleFailureReason ?: "none"}"
+                    )
                 }
 
                 val allSent = (bleSuccessCount == actionsToRun.size) || cloudSent
@@ -1130,13 +1207,15 @@ class BleAutoControlService : Service() {
                 val resultText = when {
                     executedChannel == "BLE" -> "蓝牙近场 (${rssi}dBm) · $actionSummary [BLE]"
                     executedChannel == "BLE+MQTT" -> "蓝牙+云端 (${rssi}dBm) · $actionSummary [BLE+MQTT]"
-                    executedChannel == "MQTT" -> "蓝牙靠近 (${rssi}dBm) · 云端回退$actionSummary [MQTT]"
+                    executedChannel == "MQTT" -> "蓝牙靠近 (${rssi}dBm) · 云端$actionSummary [MQTT]"
+                    channelMode == ControlChannelMode.BLE_ONLY -> "蓝牙靠近 (${rssi}dBm) · 纯蓝牙控车失败（${lastBleFailureReason ?: "蓝牙未就绪"}）"
+                    !carSupportsMqtt -> "蓝牙靠近 (${rssi}dBm) · 蓝牙失败（${lastBleFailureReason ?: "蓝牙未就绪"}），当前车辆不支持云端通道"
                     else -> "蓝牙靠近 (${rssi}dBm) · 蓝牙与云控均未连通"
                 }
 
                 DiagnosticLogger.log(
                     DiagCategory.BLE,
-                    "source=AUTO_BLE executed channel=$executedChannel actions=${actionsToRun.joinToString("+") { it.commandKey }} protocol=${effectiveProto.key} rssi=${rssi}dBm bleOkCount=$bleSuccessCount cloudFallback=${failedForCloudFallback.isNotEmpty()} cloudSent=$cloudSent"
+                    "source=AUTO_BLE executed channel=$executedChannel mode=${channelMode.key} actions=${actionsToRun.joinToString("+") { it.commandKey }} protocol=${effectiveProto.key} rssi=${rssi}dBm bleOkCount=$bleSuccessCount cloudFallback=${failedForCloudFallback.isNotEmpty() && allowCloudFallback} cloudSent=$cloudSent"
                 )
                 appendAutoControlLog(
                     commandLabel = if (actionsToRun.contains(VehicleCommand.START)) "无感解锁+启动" else "无感自动解锁",
@@ -1179,6 +1258,33 @@ class BleAutoControlService : Service() {
                     appendAutoControlLog("离开提醒", "leave_notify", true, "[AUTO_BLE] $msg")
                     postEventNotification("铃动离开提醒", msg)
                     return@launch
+                }
+
+                if (settings.leaveAction == BleLeaveAction.CLOUD_LOCK ||
+                    settings.leaveAction == BleLeaveAction.CLOUD_STOP_AND_LOCK
+                ) {
+                    val channelMode = settings.controlChannelMode
+                    val carSupportsMqtt = status1.supportsCloudMqtt
+                    if (channelMode == ControlChannelMode.BLE_ONLY) {
+                        DiagnosticLogger.log(
+                            DiagCategory.BLE,
+                            "source=AUTO_BLE leave skipped cloud action=${settings.leaveAction.key}: controlChannelMode=ble_only"
+                        )
+                        val msg = "蓝牙已离开超过 ${settings.leaveDelaySeconds} 秒（纯蓝牙模式已禁用云端离车锁车，请确认车辆已落锁）"
+                        appendAutoControlLog("离开提醒", "leave_ble_only_skip", true, "[BLE] $msg")
+                        postEventNotification("铃动离开提醒", msg)
+                        return@launch
+                    }
+                    if (!carSupportsMqtt) {
+                        DiagnosticLogger.log(
+                            DiagCategory.BLE,
+                            "source=AUTO_BLE leave skipped cloud action=${settings.leaveAction.key}: current car lacks mqHost/mqPort/mqUsername"
+                        )
+                        val msg = "蓝牙已离开超过 ${settings.leaveDelaySeconds} 秒（当前车辆不支持云端通道，请确认车辆已落锁）"
+                        appendAutoControlLog("离开提醒", "leave_no_mqtt_skip", false, "[NONE] $msg")
+                        postEventNotification("铃动离开提醒", msg)
+                        return@launch
+                    }
                 }
 
                 if (settings.leaveAction == BleLeaveAction.CLOUD_LOCK) {

@@ -261,6 +261,7 @@ fun ProfileScreen(
     if (showBleSheet) {
         BleSettingsSheet(
             settings = state.bleSettings,
+            carSupportsCloudMqtt = state.currentCarSupportsCloudMqtt,
             scanState = bleScanState,
             onUpdateSettings = onUpdateBleSettings,
             onStartScan = onStartBleScan,
@@ -1127,6 +1128,7 @@ internal fun BatteryConfigSheet(
 @Composable
 internal fun BleSettingsSheet(
     settings: BleSettings,
+    carSupportsCloudMqtt: Boolean,
     scanState: BleScanUiState,
     onUpdateSettings: (BleSettings) -> Unit,
     onStartScan: () -> Unit,
@@ -1305,6 +1307,49 @@ internal fun BleSettingsSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("蓝牙近场与无感控车", style = LingDongType.ScreenTitle, color = colors.textPrimary)
+
+            // 控车通道模式（按每辆车独立保存）
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = colors.bgSurfaceElevated,
+                border = BorderStroke(1.dp, colors.borderSubtle)
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "控车通道模式（按当前车辆独立保存）",
+                        style = LingDongType.CardTitle,
+                        color = colors.textPrimary
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        com.personal.lingdong.data.model.ControlChannelMode.entries.forEach { mode ->
+                            val isMqttOnly = mode == com.personal.lingdong.data.model.ControlChannelMode.MQTT_ONLY
+                            val enabled = !isMqttOnly || carSupportsCloudMqtt
+                            FilterChip(
+                                selected = settings.controlChannelMode == mode,
+                                enabled = enabled,
+                                onClick = {
+                                    onUpdateSettings(settings.copy(controlChannelMode = mode))
+                                },
+                                label = { Text(mode.label) },
+                                colors = chipColors
+                            )
+                        }
+                    }
+                    Text(
+                        text = if (!carSupportsCloudMqtt) {
+                            "当前车辆未下发云端通道参数，不支持「纯云端（MQTT）」及云端回退。"
+                        } else {
+                            settings.controlChannelMode.desc
+                        },
+                        style = LingDongType.Caption,
+                        color = if (!carSupportsCloudMqtt) colors.warning else colors.textSecondary
+                    )
+                }
+            }
 
             // 实时权限与后台保活状态卡（可直弹的系统权限直接弹窗，不能弹窗的精准跳设置页）
             val allReady = blePermGranted && btEnabled && notifGranted && batteryIgnored
@@ -1551,7 +1596,16 @@ internal fun BleSettingsSheet(
                         )
                     }
                 }
-                if (settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_STOP_AND_LOCK) {
+                if (settings.controlChannelMode == com.personal.lingdong.data.model.ControlChannelMode.BLE_ONLY &&
+                    (settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_STOP_AND_LOCK ||
+                        settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_LOCK)
+                ) {
+                    Text(
+                        text = "当前为「纯蓝牙（BLE）」模式，离开后不会触发云端 MQTT 关机/设防，仅发离开提醒。",
+                        style = LingDongType.Caption,
+                        color = colors.warning
+                    )
+                } else if (settings.leaveAction == com.personal.lingdong.data.model.BleLeaveAction.CLOUD_STOP_AND_LOCK) {
                     Text(
                         text = "安全机制：离开触发前会连续校验车辆位置静止（位移 ≤ 12m）且未返回，确认驻车后再依次执行关机与设防，骑行中不会误断电。",
                         style = LingDongType.Caption,
