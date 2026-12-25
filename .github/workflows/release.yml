@@ -50,6 +50,14 @@ jobs:
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
           AMAP_API_KEY: ${{ secrets.AMAP_API_KEY }}
+          PROTOCOL_78_KEY: ${{ secrets.PROTOCOL_78_KEY }}
+          PROTOCOL_85_BB: ${{ secrets.PROTOCOL_85_BB }}
+          PROTOCOL_85_JW: ${{ secrets.PROTOCOL_85_JW }}
+          PROTOCOL_85_JD: ${{ secrets.PROTOCOL_85_JD }}
+          PROTOCOL_85_AX: ${{ secrets.PROTOCOL_85_AX }}
+          PROTOCOL_85_HJ: ${{ secrets.PROTOCOL_85_HJ }}
+          PROTOCOL_85_XL: ${{ secrets.PROTOCOL_85_XL }}
+          PROTOCOL_85_YY: ${{ secrets.PROTOCOL_85_YY }}
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon

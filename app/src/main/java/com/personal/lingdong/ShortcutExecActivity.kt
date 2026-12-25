@@ -27,6 +27,10 @@ import com.personal.lingdong.data.DiagnosticLogger
 import com.personal.lingdong.data.ShortcutHelper
 import com.personal.lingdong.data.ble.BleProtocolCodec
 import com.personal.lingdong.data.ble.BleUuids
+import com.personal.lingdong.data.ble.Fee5Event
+import com.personal.lingdong.data.ble.Fee5ProtocolEngine
+import com.personal.lingdong.data.ble.Fee5ProtocolKeys
+import com.personal.lingdong.data.model.BleProtocolType
 import com.personal.lingdong.data.model.CachedVehicleProfile
 import com.personal.lingdong.data.model.ControlChannelMode
 import com.personal.lingdong.data.model.ControlLogEntry
@@ -287,6 +291,10 @@ class ShortcutExecActivity : Activity() {
             var expectedAckVariant: BleProtocolCodec.QgjVariant? = null
             var expectedAckCmdId = -1
             var pendingAckDef: CompletableDeferred<BleProtocolCodec.QgjFrame>? = null
+            var activeFee5Engine: Fee5ProtocolEngine? = null
+            var pendingFee5TokenDef: CompletableDeferred<String>? = null
+            var pendingFee5AuthDef: CompletableDeferred<Boolean>? = null
+            var pendingFee5AckDef: CompletableDeferred<Boolean>? = null
             val isConnected = java.util.concurrent.atomic.AtomicBoolean(false)
 
             val callback = object : BluetoothGattCallback() {
@@ -331,6 +339,17 @@ class ShortcutExecActivity : Activity() {
                 }
 
                 private fun handleNotify(value: ByteArray) {
+                    val fEngine = activeFee5Engine
+                    if (fEngine != null) {
+                        when (val ev = runCatching { fEngine.parseIncoming(value) }.getOrNull()) {
+                            is Fee5Event.Token -> pendingFee5TokenDef?.complete(ev.token)
+                            is Fee5Event.AuthSuccess -> pendingFee5AuthDef?.complete(true)
+                            is Fee5Event.AuthFailed -> pendingFee5AuthDef?.complete(false)
+                            is Fee5Event.Ack -> if (ev.command == command) pendingFee5AckDef?.complete(ev.success)
+                            else -> Unit
+                        }
+                        return
+                    }
                     val parsed = BleProtocolCodec.parseQgjFrame(value) ?: return
                     val v = expectedAckVariant ?: return
                     if (parsed.matches(v, expectedAckCmdId)) {
@@ -359,11 +378,87 @@ class ShortcutExecActivity : Activity() {
                 val svcV1 = gatt.getService(BleUuids.SERVICE_QGJ_V1)
                 val v1Tx = svcV1?.getCharacteristic(BleUuids.CHAR_QGJ_V1_TX)
                 val v1Rx = svcV1?.getCharacteristic(BleUuids.CHAR_QGJ_V1_RX)
+                val svcFee5 = gatt.getService(BleUuids.SERVICE_FEE5)
+                val feb5Tx = svcFee5?.getCharacteristic(BleUuids.CHAR_FEB5)
+                val feb6Rx = svcFee5?.getCharacteristic(BleUuids.CHAR_FEB6)
+
+                // 若非 QGJ 但存在 FEE5（78/85 帧），走 FEE5 短连直控流程
+                if (v2Tx == null && v1Tx == null && feb5Tx != null && feb6Rx != null) {
+                    val store = app.credentialStore
+                    val profile = store.findCachedVehicle(carId)
+                    val mType = profile?.modelType ?: store.modelType
+                    val proto = if (mType == 1 || mType == 2) BleProtocolType.FRAME_78 else BleProtocolType.FRAME_85
+                    val aesKey = Fee5ProtocolKeys.resolveKey(proto, mType)
+                        ?: return BleAutoControlService.BleCommandResult(false, "BLE", "未配置 ${proto.label} 协议密钥")
+                    val engine = Fee5ProtocolEngine(proto, aesKey)
+                    activeFee5Engine = engine
+
+                    gatt.setCharacteristicNotification(feb6Rx, true)
+                    val cccd = feb6Rx.getDescriptor(BleUuids.CCCD)
+                        ?: return BleAutoControlService.BleCommandResult(false, "BLE", "缺少蓝牙通知描述符")
+                    val cccdVal = if ((feb6Rx.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
+                        BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+                    } else {
+                        BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    }
+                    val descDef = CompletableDeferred<Int>()
+                    pendingDescDef = descDef
+                    if (!writeDescriptorCompat(gatt, cccd, cccdVal) ||
+                        withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { descDef.await() } != BluetoothGatt.GATT_SUCCESS
+                    ) {
+                        return BleAutoControlService.BleCommandResult(false, "BLE", "开启蓝牙通知失败")
+                    }
+
+                    suspend fun writeRaw(bytes: ByteArray): Boolean {
+                        val wDef = CompletableDeferred<Int>()
+                        pendingWriteDef = wDef
+                        val wt = if ((feb5Tx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+                            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        } else {
+                            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                        }
+                        if (!writeCharCompat(gatt, feb5Tx, bytes, wt)) return false
+                        return withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { wDef.await() } == BluetoothGatt.GATT_SUCCESS
+                    }
+
+                    val tokDef = CompletableDeferred<String>()
+                    pendingFee5TokenDef = tokDef
+                    if (!writeRaw(engine.buildTokenRequest())) {
+                        return BleAutoControlService.BleCommandResult(false, "BLE", "蓝牙 Token 请求写入失败")
+                    }
+                    val token = withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { tokDef.await() }
+                        ?: return BleAutoControlService.BleCommandResult(false, "BLE", "等待车端 Token 超时")
+
+                    if (engine.requiresLogin) {
+                        val pw = (if (profile?.shareCarFlag == true) profile.blePasswordChildren.firstOrNull() else profile?.blePasswordMain)
+                            ?: store.resolveQgjBlePassword().orEmpty()
+                        val uid = store.uid.orEmpty()
+                        val loginFrame = runCatching { engine.buildLogin(token, pw, uid) }.getOrNull()
+                            ?: return BleAutoControlService.BleCommandResult(false, "BLE", "缺少 85 帧蓝牙密码或 UID")
+                        val aDef = CompletableDeferred<Boolean>()
+                        pendingFee5AuthDef = aDef
+                        if (!writeRaw(loginFrame) || withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { aDef.await() } != true) {
+                            return BleAutoControlService.BleCommandResult(false, "BLE", "85 帧蓝牙鉴权失败")
+                        }
+                    }
+
+                    val ackDef = CompletableDeferred<Boolean>()
+                    pendingFee5AckDef = ackDef
+                    if (!writeRaw(engine.buildCommand(command, token))) {
+                        return BleAutoControlService.BleCommandResult(false, "BLE", "蓝牙控车帧写入失败")
+                    }
+                    val ok = withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { ackDef.await() } == true
+                    return BleAutoControlService.BleCommandResult(
+                        success = ok,
+                        channelLabel = "BLE",
+                        detail = if (ok) "「${command.label}」已通过蓝牙静默执行" else "蓝牙控车回执失败"
+                    )
+                }
 
                 val (variant, txChar, rxChar) = when {
                     v2Tx != null && v2Rx != null -> Triple(BleProtocolCodec.QgjVariant.V2, v2Tx, v2Rx)
                     v1Tx != null && v1Rx != null -> Triple(BleProtocolCodec.QgjVariant.V1, v1Tx, v1Rx)
-                    else -> return BleAutoControlService.BleCommandResult(false, "BLE", "未识别到 QGJ 蓝牙控车服务")
+                    else -> return BleAutoControlService.BleCommandResult(false, "BLE", "未识别到支持的蓝牙控车服务")
                 }
 
                 // 开启 INDICATE / NOTIFY

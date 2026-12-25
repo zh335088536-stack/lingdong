@@ -38,8 +38,8 @@ android {
         applicationId = "com.personal.lingdong"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.2.2"
+        versionCode = 6
+        versionName = "1.3.0"
 
         ndk {
             // 仅保留主流 64 位 ARM 架构，剔除高德地图 x86/x86_64/armeabi-v7a 冗余 so，显著减小安装包体积
@@ -50,6 +50,21 @@ android {
 
         manifestPlaceholders["AMAP_API_KEY"] = amapApiKey
         buildConfigField("String", "AMAP_API_KEY", "\"$amapApiKey\"")
+
+        // 可选：78 帧 / 85 帧 BLE 互操作 AES 协议常量（不硬编码进开源仓库，构建期从 local.properties 或环境变量注入）
+        listOf(
+            "PROTOCOL_78_KEY",
+            "PROTOCOL_85_BB",
+            "PROTOCOL_85_JW",
+            "PROTOCOL_85_JD",
+            "PROTOCOL_85_AX",
+            "PROTOCOL_85_HJ",
+            "PROTOCOL_85_XL",
+            "PROTOCOL_85_YY"
+        ).forEach { keyName ->
+            val v = readSigningProp(keyName).replace("\"", "")
+            buildConfigField("String", keyName, "\"$v\"")
+        }
     }
 
     if (hasReleaseSigning) {

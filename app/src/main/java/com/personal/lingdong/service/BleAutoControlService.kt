@@ -37,6 +37,9 @@ import com.personal.lingdong.data.DiagCategory
 import com.personal.lingdong.data.DiagnosticLogger
 import com.personal.lingdong.data.ble.BleProtocolCodec
 import com.personal.lingdong.data.ble.BleUuids
+import com.personal.lingdong.data.ble.Fee5Event
+import com.personal.lingdong.data.ble.Fee5ProtocolEngine
+import com.personal.lingdong.data.ble.Fee5ProtocolKeys
 import com.personal.lingdong.data.model.ApiResult
 import com.personal.lingdong.data.model.BleLeaveAction
 import com.personal.lingdong.data.model.BleSettings
@@ -116,6 +119,39 @@ class BleAutoControlService : Service() {
 
     @Volatile
     private var pendingQgjAck: PendingQgjAck? = null
+
+    // 78 帧 / 85 帧（FEE5 -> FEB5 写 / FEB6 通知）会话状态
+    @Volatile
+    private var fee5Engine: Fee5ProtocolEngine? = null
+
+    @Volatile
+    private var fee5TxChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var fee5RxChar: BluetoothGattCharacteristic? = null
+
+    @Volatile
+    private var fee5Token: String? = null
+
+    @Volatile
+    private var isFee5NotificationEnabled = false
+
+    @Volatile
+    private var isFee5Authenticated = false
+
+    @Volatile
+    private var pendingFee5Token: CompletableDeferred<String>? = null
+
+    @Volatile
+    private var pendingFee5Auth: CompletableDeferred<Boolean>? = null
+
+    private data class PendingFee5Ack(
+        val expectedCommand: VehicleCommand,
+        val deferred: CompletableDeferred<Boolean> = CompletableDeferred()
+    )
+
+    @Volatile
+    private var pendingFee5Ack: PendingFee5Ack? = null
 
     @Volatile
     private var isGattConnected = false
@@ -533,6 +569,36 @@ class BleAutoControlService : Service() {
                     }
                     else -> {
                         resetQgjSessionState()
+                        // 尝试定位 78 帧 / 85 帧主通道 (fee5 -> feb5/feb6)
+                        val svcFee5 = gatt.getService(BleUuids.SERVICE_FEE5)
+                        val feb5Tx = svcFee5?.getCharacteristic(BleUuids.CHAR_FEB5)
+                        val feb6Rx = svcFee5?.getCharacteristic(BleUuids.CHAR_FEB6)
+                        if (feb5Tx != null && feb6Rx != null) {
+                            val resolvedProto = if (match?.protocol == com.personal.lingdong.data.model.BleProtocolType.FRAME_78) {
+                                com.personal.lingdong.data.model.BleProtocolType.FRAME_78
+                            } else {
+                                com.personal.lingdong.data.model.BleProtocolType.FRAME_85
+                            }
+                            val aesKey = Fee5ProtocolKeys.resolveKey(resolvedProto, store.modelType)
+                            if (aesKey != null) {
+                                fee5Engine = Fee5ProtocolEngine(resolvedProto, aesKey)
+                                fee5TxChar = feb5Tx
+                                fee5RxChar = feb6Rx
+                                fee5Token = null
+                                isFee5NotificationEnabled = false
+                                isFee5Authenticated = false
+                                DiagnosticLogger.log(
+                                    DiagCategory.BLE,
+                                    "source=AUTO_BLE fee5 chars located protocol=${resolvedProto.key} txPrefix=${BleProtocolCodec.shortUuidPrefix(feb5Tx.uuid)} rxPrefix=${BleProtocolCodec.shortUuidPrefix(feb6Rx.uuid)}"
+                                )
+                                scope.launch { setupFee5Session(gatt) }
+                            } else {
+                                DiagnosticLogger.log(
+                                    DiagCategory.BLE,
+                                    "source=AUTO_BLE fee5 protocol=${resolvedProto.key} detected but AES protocol key not configured (modelType=${store.modelType})"
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -630,17 +696,78 @@ class BleAutoControlService : Service() {
         pendingCharWrite = null
         pendingQgjAck?.deferred?.cancel()
         pendingQgjAck = null
+
+        fee5Engine = null
+        fee5TxChar = null
+        fee5RxChar = null
+        fee5Token = null
+        isFee5NotificationEnabled = false
+        isFee5Authenticated = false
+        pendingFee5Token?.cancel()
+        pendingFee5Token = null
+        pendingFee5Auth?.cancel()
+        pendingFee5Auth = null
+        pendingFee5Ack?.deferred?.cancel()
+        pendingFee5Ack = null
     }
 
     private fun updateLiveGattState() {
         _liveProximity.value = _liveProximity.value.copy(
             isGattConnected = isGattConnected,
-            isQgjAuthenticated = isQgjAuthenticated
+            isQgjAuthenticated = isQgjAuthenticated || isFee5Authenticated
         )
     }
 
     private fun handleCharacteristicNotify(characteristic: BluetoothGattCharacteristic, value: ByteArray) {
         val charPrefix = BleProtocolCodec.shortUuidPrefix(characteristic.uuid)
+
+        // 若当前为 78 / 85 帧（FEE5/FEB6）通道，交由 Fee5ProtocolEngine 解密解析（绝不打印明文）
+        val activeFee5 = fee5Engine
+        if (activeFee5 != null && characteristic.uuid == BleUuids.CHAR_FEB6) {
+            val event = runCatching { activeFee5.parseIncoming(value) }.getOrDefault(Fee5Event.Unknown(value.size))
+            when (event) {
+                is Fee5Event.Token -> {
+                    fee5Token = event.token
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE fee5 notify charPrefix=$charPrefix bytes=${value.size} event=Token"
+                    )
+                    pendingFee5Token?.complete(event.token)
+                }
+                is Fee5Event.AuthSuccess -> {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE fee5 notify charPrefix=$charPrefix bytes=${value.size} event=AuthSuccess"
+                    )
+                    pendingFee5Auth?.complete(true)
+                }
+                is Fee5Event.AuthFailed -> {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE fee5 notify charPrefix=$charPrefix bytes=${value.size} event=AuthFailed"
+                    )
+                    pendingFee5Auth?.complete(false)
+                }
+                is Fee5Event.Ack -> {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE fee5 notify charPrefix=$charPrefix bytes=${value.size} event=Ack cmd=${event.command.commandKey} ok=${event.success}"
+                    )
+                    val p = pendingFee5Ack
+                    if (p != null && p.expectedCommand == event.command) {
+                        p.deferred.complete(event.success)
+                    }
+                }
+                is Fee5Event.Unknown -> {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE fee5 notify charPrefix=$charPrefix bytes=${value.size} event=Unknown"
+                    )
+                }
+            }
+            return
+        }
+
         val parsed = BleProtocolCodec.parseQgjFrame(value)
         val ackByte = BleProtocolCodec.formatQgjAckByte(parsed?.payload)
         DiagnosticLogger.log(
@@ -890,16 +1017,177 @@ class BleAutoControlService : Service() {
     }
 
     fun isBleCommandReady(): Boolean {
-        return isGattConnected && activeGatt != null && qgjVariant != null && qgjTxChar != null && qgjRxChar != null
+        val qgjReady = isGattConnected && activeGatt != null && qgjVariant != null && qgjTxChar != null && qgjRxChar != null
+        val fee5Ready = isGattConnected && activeGatt != null && fee5Engine != null && fee5TxChar != null && fee5RxChar != null
+        return qgjReady || fee5Ready
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun setupFee5Session(gatt: BluetoothGatt) {
+        gattOpMutex.withLock {
+            if (!isGattConnected || activeGatt !== gatt) return
+            val engine = fee5Engine ?: return
+            val txChar = fee5TxChar ?: return
+            val rxChar = fee5RxChar ?: return
+            if (!enableFee5NotificationsLocked(gatt, rxChar)) return
+            authenticateFee5Locked(gatt, engine, txChar)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun enableFee5NotificationsLocked(
+        gatt: BluetoothGatt,
+        rxChar: BluetoothGattCharacteristic
+    ): Boolean {
+        if (isFee5NotificationEnabled) return true
+        val charPrefix = BleProtocolCodec.shortUuidPrefix(rxChar.uuid)
+        val localOk = runCatching { gatt.setCharacteristicNotification(rxChar, true) }.getOrDefault(false)
+        val cccd = rxChar.getDescriptor(BleUuids.CCCD)
+        if (!localOk || cccd == null) return false
+
+        val useIndicate = (rxChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0
+        val cccdVal = if (useIndicate) BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
+        else BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+        val deferred = CompletableDeferred<Int>()
+        pendingDescriptorWrite = deferred
+        if (!writeDescriptorCompat(gatt, cccd, cccdVal)) {
+            pendingDescriptorWrite = null
+            return false
+        }
+        val status = withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { deferred.await() }
+        if (pendingDescriptorWrite === deferred) pendingDescriptorWrite = null
+        val ok = status == BluetoothGatt.GATT_SUCCESS
+        isFee5NotificationEnabled = ok
+        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE fee5 cccdEnable charPrefix=$charPrefix status=${status ?: -1} ok=$ok")
+        return ok
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun writeFee5BytesLocked(
+        gatt: BluetoothGatt,
+        txChar: BluetoothGattCharacteristic,
+        payload: ByteArray,
+        cmdTag: String
+    ): Boolean {
+        val writeDeferred = CompletableDeferred<Int>()
+        pendingCharWrite = writeDeferred
+        val writeType = if ((txChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        }
+        val reqOk = writeCharacteristicCompat(gatt, txChar, payload, writeType)
+        DiagnosticLogger.log(
+            DiagCategory.BLE,
+            "source=AUTO_BLE fee5 write charPrefix=${BleProtocolCodec.shortUuidPrefix(txChar.uuid)} cmd=$cmdTag len=${payload.size} writeReqOk=$reqOk"
+        )
+        if (!reqOk) {
+            if (pendingCharWrite === writeDeferred) pendingCharWrite = null
+            return false
+        }
+        val status = withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { writeDeferred.await() }
+        if (pendingCharWrite === writeDeferred) pendingCharWrite = null
+        return status == BluetoothGatt.GATT_SUCCESS
+    }
+
+    @SuppressLint("MissingPermission")
+    private suspend fun authenticateFee5Locked(
+        gatt: BluetoothGatt,
+        engine: Fee5ProtocolEngine,
+        txChar: BluetoothGattCharacteristic
+    ): Boolean {
+        if (isFee5Authenticated && !fee5Token.isNullOrBlank()) return true
+
+        // 1. 请求车端随机 Token
+        val tokenDef = CompletableDeferred<String>()
+        pendingFee5Token = tokenDef
+        val reqOk = writeFee5BytesLocked(gatt, txChar, engine.buildTokenRequest(), "fee5_token_req")
+        if (!reqOk) {
+            if (pendingFee5Token === tokenDef) pendingFee5Token = null
+            return false
+        }
+        val token = withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { tokenDef.await() }
+        if (pendingFee5Token === tokenDef) pendingFee5Token = null
+        if (token.isNullOrBlank()) {
+            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE fee5 token timeout protocol=${engine.protocol.key}")
+            return false
+        }
+        fee5Token = token
+
+        // 2. 78 帧无需登录，拿到 Token 即就绪；85 帧发送 AES 登录帧
+        if (!engine.requiresLogin) {
+            isFee5Authenticated = true
+            updateLiveGattState()
+            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE fee5 auth ok protocol=frame_78 (no login required)")
+            return true
+        }
+
+        val store = (application as LingDongApp).credentialStore
+        val password = store.resolveQgjBlePassword().orEmpty()
+        val uid = store.uid.orEmpty()
+        val loginFrame = runCatching { engine.buildLogin(token, password, uid) }.getOrNull()
+        if (loginFrame == null) {
+            DiagnosticLogger.log(
+                DiagCategory.BLE,
+                "source=AUTO_BLE fee5 login skipped protocol=frame_85 pwPresent=${password.isNotBlank()} uidPresent=${uid.isNotBlank()}"
+            )
+            return false
+        }
+        val authDef = CompletableDeferred<Boolean>()
+        pendingFee5Auth = authDef
+        val loginWriteOk = writeFee5BytesLocked(gatt, txChar, loginFrame, "fee5_login")
+        if (!loginWriteOk) {
+            if (pendingFee5Auth === authDef) pendingFee5Auth = null
+            return false
+        }
+        val authOk = withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { authDef.await() } == true
+        if (pendingFee5Auth === authDef) pendingFee5Auth = null
+        isFee5Authenticated = authOk
+        updateLiveGattState()
+        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE fee5 auth result protocol=frame_85 authOk=$authOk")
+        return authOk
     }
 
     /**
-     * 通过已连接的 BLE GATT 通道直接下发 QGJ-V2/V1 控车指令（含按需 CCCD 订阅与鉴权握手、会话失效自动重鉴权一次）。
+     * 通过已连接的 BLE GATT 通道直接下发 QGJ-V2/V1 或 78/85 帧控车指令。
      */
     @SuppressLint("MissingPermission")
     suspend fun sendBleCommand(command: VehicleCommand): BleCommandResult {
         return gattOpMutex.withLock {
             val gatt = activeGatt
+            val activeFee5 = fee5Engine
+            val fTx = fee5TxChar
+            val fRx = fee5RxChar
+            if (isGattConnected && gatt != null && activeFee5 != null && fTx != null && fRx != null) {
+                if (!enableFee5NotificationsLocked(gatt, fRx)) {
+                    return@withLock BleCommandResult(false, "BLE", "BLE 通知订阅失败")
+                }
+                if (!authenticateFee5Locked(gatt, activeFee5, fTx)) {
+                    return@withLock BleCommandResult(false, "BLE", "78/85 帧 BLE 鉴权失败")
+                }
+                val token = fee5Token ?: return@withLock BleCommandResult(false, "BLE", "缺少 BLE Token")
+                val cmdFrame = activeFee5.buildCommand(command, token)
+                val ackHolder = PendingFee5Ack(command)
+                pendingFee5Ack = ackHolder
+                val wOk = writeFee5BytesLocked(gatt, fTx, cmdFrame, "fee5_${command.commandKey}")
+                if (!wOk) {
+                    if (pendingFee5Ack === ackHolder) pendingFee5Ack = null
+                    return@withLock BleCommandResult(false, "BLE", "BLE 特征写入失败")
+                }
+                val ackOk = withTimeoutOrNull(GATT_OP_TIMEOUT_MS) { ackHolder.deferred.await() }
+                if (pendingFee5Ack === ackHolder) pendingFee5Ack = null
+                val finalOk = ackOk == true
+                DiagnosticLogger.log(
+                    DiagCategory.BLE,
+                    "source=AUTO_BLE bleCommandResult channel=BLE protocol=${activeFee5.protocol.key} cmd=${command.commandKey} writeOk=$wOk ackOk=$ackOk success=$finalOk"
+                )
+                return@withLock BleCommandResult(
+                    success = finalOk,
+                    channelLabel = "BLE",
+                    detail = if (finalOk) "「${command.label}」已通过蓝牙近场执行" else "BLE 控车回执失败或超时"
+                )
+            }
+
             val variant = qgjVariant
             val txChar = qgjTxChar
             val rxChar = qgjRxChar
