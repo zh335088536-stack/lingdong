@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material3.AlertDialog
@@ -351,7 +352,40 @@ fun ProfileScreen(
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text("我的", style = LingDongType.ScreenTitle, color = colors.textPrimary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("我的", style = LingDongType.ScreenTitle, color = colors.textPrimary)
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = colors.bgSurface,
+                    border = BorderStroke(1.dp, colors.borderSubtle),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable { showLogoutDialog = true }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Logout,
+                            contentDescription = "退出登录",
+                            tint = colors.danger,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "退出",
+                            style = LingDongType.Caption,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.danger
+                        )
+                    }
+                }
+            }
 
             // ==================== 分组 1：爱车档案卡片 ====================
             Surface(
@@ -736,23 +770,7 @@ fun ProfileScreen(
                 }
             }
 
-            // 最底部克制的红色文字按钮「退出登录」
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                TextButton(onClick = { showLogoutDialog = true }) {
-                    Text(
-                        text = "退出登录",
-                        style = LingDongType.CardTitle,
-                        color = colors.danger
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(12.dp))
         }
 
         // 顶部轻量化 Toast（用于反馈 MQTT 连接失败原因等）

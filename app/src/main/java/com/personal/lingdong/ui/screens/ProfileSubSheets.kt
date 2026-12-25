@@ -126,7 +126,37 @@ fun EcuOtaSheet(
                         )
                     }
 
-                    if (bleEcuState != null) {
+                    if (bleEcuState == null) {
+                        HorizontalDivider(color = colors.borderSubtle)
+                        Text(
+                            text = "可调项预览（连上蓝牙读取后按本车硬件能力自动解锁对应开关）",
+                            style = LingDongType.Caption,
+                            color = colors.textTertiary
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(
+                                "TCS 防滑", "缓启动", "运动起步", "定速巡航",
+                                "推车助力", "倒车模式", "坡道驻车", "防溜坡",
+                                "低电保护", "能量回收", "陡坡缓降"
+                            ).forEach { tag ->
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = colors.bgSurface,
+                                    border = BorderStroke(1.dp, colors.borderSubtle)
+                                ) {
+                                    Text(
+                                        text = tag,
+                                        style = LingDongType.Caption,
+                                        color = colors.textSecondary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    } else {
                         HorizontalDivider(color = colors.borderSubtle)
 
                         // 单开关项（仅展示该车 ECU 能力位支持的项）
