@@ -15,6 +15,21 @@ val localProps = Properties().apply {
 }
 val amapApiKey: String = localProps.getProperty("AMAP_API_KEY", "").trim()
 
+fun readSigningProp(key: String): String =
+    localProps.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv(key)?.trim().orEmpty()
+
+val releaseStoreFilePath: String = readSigningProp("RELEASE_STORE_FILE")
+val releaseStorePassword: String = readSigningProp("RELEASE_STORE_PASSWORD")
+val releaseKeyAlias: String = readSigningProp("RELEASE_KEY_ALIAS")
+val releaseKeyPassword: String = readSigningProp("RELEASE_KEY_PASSWORD")
+val hasReleaseSigning: Boolean =
+    releaseStoreFilePath.isNotEmpty() &&
+        releaseStorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty() &&
+        file(releaseStoreFilePath).exists()
+
 android {
     namespace = "com.personal.lingdong"
     compileSdk = 35
@@ -23,8 +38,8 @@ android {
         applicationId = "com.personal.lingdong"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -32,10 +47,24 @@ android {
         buildConfigField("String", "AMAP_API_KEY", "\"$amapApiKey\"")
     }
 
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseStoreFilePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

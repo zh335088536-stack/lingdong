@@ -23,3 +23,12 @@
 # Keep Eclipse Paho MQTTv3
 -keep class org.eclipse.paho.client.mqttv3.** { *; }
 -dontwarn org.eclipse.paho.client.mqttv3.**
+
+# Keep AMap 3D Map & Search SDK (required when R8 minify is enabled on release)
+-keep class com.amap.api.** { *; }
+-keep class com.autonavi.** { *; }
+-keep class com.loc.** { *; }
+-dontwarn com.amap.api.**
+-dontwarn com.autonavi.**
+-dontwarn com.loc.**
+
