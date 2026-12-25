@@ -146,9 +146,24 @@ fun ShortcutManagerSheet(
         listOf(CachedVehicleProfile(carId = fallbackCarId.ifBlank { "default" }, carName = fallbackCarName))
     }
 
-    var selectedCar by remember { mutableStateOf(vehicleList.first()) }
-    var selectedChannel by remember { mutableStateOf(ShortcutChannel.CLOUD) }
-    var selectedCommand by remember { mutableStateOf(VehicleCommand.UNLOCK) }
+    val nameCounts = vehicleList.groupingBy { it.carName.ifBlank { "台铃电动车" } }.eachCount()
+
+    var selectedCar by remember(vehicleList) { mutableStateOf(vehicleList.first()) }
+    var selectedChannel by remember(selectedCar.carId) {
+        mutableStateOf(
+            if (selectedCar.supportsCloudMqtt) ShortcutChannel.BLE else ShortcutChannel.BLE
+        )
+    }
+    var selectedCommand by remember { mutableStateOf(VehicleCommand.START) }
+    var customLabel by remember(selectedCar.carId, selectedCommand) {
+        mutableStateOf(
+            com.personal.lingdong.data.ShortcutHelper.buildDefaultLabel(
+                command = selectedCommand,
+                carSuffix = selectedCar.shortSuffix,
+                carName = selectedCar.carName
+            )
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -166,18 +181,29 @@ fun ShortcutManagerSheet(
         ) {
             Text("桌面快捷方式", style = LingDongType.ScreenTitle, color = colors.textPrimary)
             Text(
-                text = "选择车辆、执行通道与控车动作，一键固定到手机桌面（也可在首页长按控车按钮快速创建）。",
+                text = "点击桌面图标将在后台静默控车，不弹进应用；每台车与动作自动生成专属配色图标和角标。",
                 style = LingDongType.Caption,
                 color = colors.textSecondary
             )
 
             Text("1. 选择车辆", style = LingDongType.CardTitle, color = colors.textPrimary)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 vehicleList.forEach { car ->
+                    val isDup = (nameCounts[car.carName.ifBlank { "台铃电动车" }] ?: 0) > 1
+                    val title = car.disambiguatedLabel(duplicateName = isDup || vehicleList.size > 1)
+                    val capTag = if (car.supportsCloudMqtt) "蓝牙+云端" else "仅蓝牙"
                     FilterChip(
                         selected = selectedCar.carId == car.carId,
-                        onClick = { selectedCar = car },
-                        label = { Text(car.carName.take(12)) },
+                        onClick = {
+                            selectedCar = car
+                            if (!car.supportsCloudMqtt && selectedChannel == ShortcutChannel.CLOUD) {
+                                selectedChannel = ShortcutChannel.BLE
+                            }
+                        },
+                        label = { Text("$title ($capTag)") },
                         colors = chipColors
                     )
                 }
@@ -188,13 +214,22 @@ fun ShortcutManagerSheet(
             Text("2. 执行通道", style = LingDongType.CardTitle, color = colors.textPrimary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 ShortcutChannel.entries.forEach { ch ->
+                    val enabled = ch != ShortcutChannel.CLOUD || selectedCar.supportsCloudMqtt
                     FilterChip(
                         selected = selectedChannel == ch,
+                        enabled = enabled,
                         onClick = { selectedChannel = ch },
                         label = { Text(ch.label) },
                         colors = chipColors
                     )
                 }
+            }
+            if (!selectedCar.supportsCloudMqtt) {
+                Text(
+                    text = "当前选中车辆未下发云端参数，已自动锁定为「蓝牙近场」。",
+                    style = LingDongType.Caption,
+                    color = colors.warning
+                )
             }
 
             HorizontalDivider(color = colors.borderSubtle)
@@ -214,11 +249,26 @@ fun ShortcutManagerSheet(
                 }
             }
 
+            HorizontalDivider(color = colors.borderSubtle)
+
+            Text("4. 桌面显示名称（最多 8 字，防截断）", style = LingDongType.CardTitle, color = colors.textPrimary)
+            androidx.compose.material3.OutlinedTextField(
+                value = customLabel,
+                onValueChange = { customLabel = it.take(10) },
+                singleLine = true,
+                placeholder = { Text("例如：启动·${selectedCar.shortSuffix.ifBlank { "1号车" }}") },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            )
+
             Spacer(modifier = Modifier.height(4.dp))
 
             Button(
                 onClick = {
-                    onPinShortcut(selectedCar.carId, selectedCar.carName, selectedCommand, selectedChannel)
+                    val labelPayload = customLabel.trim().takeIf { it.isNotBlank() }
+                        ?.let { "${com.personal.lingdong.ui.MainViewModel.CUSTOM_SHORTCUT_LABEL_PREFIX}$it" }
+                        ?: selectedCar.carName
+                    onPinShortcut(selectedCar.carId, labelPayload, selectedCommand, selectedChannel)
                 },
                 modifier = Modifier
                     .fillMaxWidth()

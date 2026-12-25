@@ -352,6 +352,7 @@ data class CachedVehicleProfile(
     val carName: String = "我的台铃电动车",
     val frame: String = "",
     val imei: String = "",
+    val imeiGps: String? = null,
     val modelType: Int? = null,
     val carPhotoUrl: String? = null,
     val bleProtocolKey: String = BleProtocolType.FRAME_78.key,
@@ -361,6 +362,11 @@ data class CachedVehicleProfile(
     val controlChannelModeKey: String? = null,
     val bleMac: String? = null,
     val bleName: String? = null,
+    val blePasswordMain: String? = null,
+    val blePasswordChildren: List<String> = emptyList(),
+    val bleLinkCode: String? = null,
+    val carUserId: String? = null,
+    val shareCarFlag: Boolean = false,
     val mqHost: String? = null,
     val mqPort: Int? = null,
     val mqUsername: String? = null,
@@ -368,7 +374,27 @@ data class CachedVehicleProfile(
     val centralVersion: String? = null,
     val bleVersion: String? = null,
     val motorCtrlVersion: String? = null
-)
+) {
+    val supportsCloudMqtt: Boolean
+        get() = !mqHost.isNullOrBlank() && (mqPort ?: 0) > 0 && !mqUsername.isNullOrBlank()
+
+    /** 用于区分同名车辆的短标识（优先车架号后4位，其次 MAC 后4位，最后 carId 后4位） */
+    val shortSuffix: String
+        get() = frame.filter { it.isLetterOrDigit() }.takeLast(4).uppercase()
+            .ifBlank { bleMac.orEmpty().filter { it.isLetterOrDigit() }.takeLast(4).uppercase() }
+            .ifBlank { carId.takeLast(4) }
+
+    /** 桌面图标右下角 2 字符小角标 */
+    val iconBadge: String
+        get() = shortSuffix.takeLast(2).ifBlank { carId.takeLast(2) }
+
+    /** 供列表/快捷方式选择展示的清晰区分名称 */
+    fun disambiguatedLabel(duplicateName: Boolean): String {
+        val base = carName.ifBlank { "台铃电动车" }
+        val suffix = shortSuffix
+        return if (duplicateName && suffix.isNotBlank()) "$base · $suffix" else base
+    }
+}
 
 @Serializable
 data class OfflineCarStatusCache(

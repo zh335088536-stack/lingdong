@@ -1515,6 +1515,13 @@ class BleAutoControlService : Service() {
 
         fun isBleGattReady(): Boolean = activeInstance?.isBleCommandReady() == true
 
+        fun isBleGattReadyForMac(targetMac: String?): Boolean {
+            val inst = activeInstance ?: return false
+            if (!inst.isBleCommandReady()) return false
+            val normTarget = normalizeBleMac(targetMac) ?: return true
+            return inst.activeMonitoredMac.equals(normTarget, ignoreCase = true)
+        }
+
         suspend fun sendCommandViaActiveBle(command: VehicleCommand): BleCommandResult? {
             return activeInstance?.sendBleCommand(command)
         }

@@ -532,7 +532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _dashboardState.update { it.copy(officialCarPhotoUrl = resolvedCarPhoto) }
             }
 
-            // 保存多车隔离档案 + 离线车况缓存
+            // 保存多车隔离档案 + 离线车况缓存（含各车独立 BLE 凭据与云端参数，供桌面快捷方式静默直控）
             if (status != null) {
                 if (status.carId.isNotBlank()) {
                     store.upsertCachedVehicle(
@@ -541,14 +541,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             carName = status.carName,
                             frame = status.frame,
                             imei = status.imei,
+                            imeiGps = status.imeiGps,
                             modelType = status.modelType,
                             carPhotoUrl = resolvedCarPhoto,
+                            bleMac = status.bleMac,
+                            bleName = status.carName,
+                            blePasswordMain = status.blePasswordMain,
+                            blePasswordChildren = status.blePasswordChildren.ifEmpty {
+                                listOfNotNull(status.blePasswordChild)
+                            },
+                            bleLinkCode = status.linkCode,
+                            carUserId = status.carUserId,
+                            shareCarFlag = status.shareCarFlag,
                             mqHost = status.mqHost,
                             mqPort = status.mqPort,
                             mqUsername = status.mqUsername,
                             mqPassword = status.mqPassword
                         )
                     )
+                    _profileState.update { it.copy(cachedVehicles = store.loadCachedVehicles()) }
                 }
                 store.saveOfflineCarStatus(
                     OfflineCarStatusCache(
@@ -1411,14 +1422,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         command: VehicleCommand,
         channel: ShortcutChannel
     ) {
+        val profile = store.findCachedVehicle(carId)
+        val isCustom = carName.startsWith(CUSTOM_SHORTCUT_LABEL_PREFIX)
+        val customLabel = if (isCustom) {
+            carName.removePrefix(CUSTOM_SHORTCUT_LABEL_PREFIX).trim()
+        } else {
+            ShortcutHelper.buildDefaultLabel(command, profile?.shortSuffix, carName)
+        }
         val (_, feedback) = ShortcutHelper.pinVehicleShortcut(
             context = app,
             carId = carId,
-            carName = carName,
+            carName = profile?.carName ?: carName,
             command = command,
-            channel = channel
+            channel = channel,
+            customLabel = customLabel,
+            badgeText = profile?.iconBadge
         )
         showToast(feedback)
+    }
+
+    companion object {
+        const val CUSTOM_SHORTCUT_LABEL_PREFIX = "@custom:"
     }
 
     fun handleShortcutIntent(carId: String?, commandKey: String?, channelKey: String?) {

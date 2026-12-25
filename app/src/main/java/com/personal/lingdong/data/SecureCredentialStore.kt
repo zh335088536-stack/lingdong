@@ -386,14 +386,21 @@ class SecureCredentialStore(context: Context) {
                 carName = profile.carName.ifBlank { prev.carName },
                 frame = profile.frame.ifBlank { prev.frame },
                 imei = profile.imei.ifBlank { prev.imei },
+                imeiGps = profile.imeiGps ?: prev.imeiGps,
                 modelType = profile.modelType ?: prev.modelType,
                 carPhotoUrl = profile.carPhotoUrl ?: prev.carPhotoUrl,
                 bleProtocolKey = profile.bleProtocolKey.ifBlank { prev.bleProtocolKey },
                 detectedBleProtocolKey = profile.detectedBleProtocolKey ?: prev.detectedBleProtocolKey,
                 detectedFromGatt = profile.detectedFromGatt || prev.detectedFromGatt,
                 manualBleProtocolKey = profile.manualBleProtocolKey ?: prev.manualBleProtocolKey,
+                controlChannelModeKey = profile.controlChannelModeKey ?: prev.controlChannelModeKey,
                 bleMac = profile.bleMac ?: prev.bleMac,
                 bleName = profile.bleName ?: prev.bleName,
+                blePasswordMain = profile.blePasswordMain ?: prev.blePasswordMain,
+                blePasswordChildren = profile.blePasswordChildren.ifEmpty { prev.blePasswordChildren },
+                bleLinkCode = profile.bleLinkCode ?: prev.bleLinkCode,
+                carUserId = profile.carUserId ?: prev.carUserId,
+                shareCarFlag = profile.shareCarFlag || prev.shareCarFlag,
                 mqHost = profile.mqHost ?: prev.mqHost,
                 mqPort = profile.mqPort ?: prev.mqPort,
                 mqUsername = profile.mqUsername ?: prev.mqUsername,
@@ -705,6 +712,75 @@ class SecureCredentialStore(context: Context) {
      * - 覆盖 main / children[0..n] / linkCode 与 u32be / u32le / u32le_uidbe / u32be_uid0 / hex4 / ascii4 编码；
      * - 调用方按实际编码后的帧字节去重，避免重复发送相同报文。
      */
+    fun findCachedVehicle(targetCarId: String?): com.personal.lingdong.data.model.CachedVehicleProfile? {
+        val cid = targetCarId?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        return loadCachedVehicles().firstOrNull { it.carId == cid }
+    }
+
+    /**
+     * 按指定车辆档案生成 QGJ 鉴权候选列表（供桌面快捷方式等跨车静默直控使用）。
+     */
+    fun resolveQgjAuthCandidatesForCar(
+        targetCarId: String?,
+        requireUid: Boolean
+    ): List<QgjAuthCandidate> {
+        val cid = targetCarId?.trim()?.takeIf { it.isNotBlank() }
+        if (cid == null || cid == carId) {
+            return resolveQgjAuthCandidates(requireUid)
+        }
+        val profile = findCachedVehicle(cid) ?: return resolveQgjAuthCandidates(requireUid)
+        val mainPw = profile.blePasswordMain?.trim()?.takeIf { it.isNotBlank() }
+        val children = profile.blePasswordChildren.map { it.trim() }.filter { it.isNotBlank() }
+        val linkPw = profile.bleLinkCode?.trim()?.takeIf { it.isNotBlank() }
+        val primaryUidPair = uid?.trim()?.takeIf { it.isNotBlank() }?.let { "loginUid" to it }
+            ?: profile.carUserId?.trim()?.takeIf { it.isNotBlank() }?.let { "carUserId" to it }
+            ?: if (!requireUid) ("none" to "0") else null
+        if (primaryUidPair == null) return emptyList()
+
+        val result = mutableListOf<QgjAuthCandidate>()
+        fun addCand(
+            pwSource: String,
+            password: String,
+            uidPair: Pair<String, String>,
+            encoding: com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding
+        ) {
+            result.add(QgjAuthCandidate("${pwSource}_${encoding.tag}_${uidPair.first}", pwSource, password, uidPair.first, uidPair.second, encoding))
+        }
+
+        val pwOrder = mutableListOf<Pair<String, String>>()
+        if (profile.shareCarFlag) {
+            children.forEachIndexed { idx, pw -> pwOrder.add("child$idx" to pw) }
+            if (mainPw != null) pwOrder.add("main" to mainPw)
+        } else {
+            if (mainPw != null) pwOrder.add("main" to mainPw)
+            children.forEachIndexed { idx, pw -> pwOrder.add("child$idx" to pw) }
+        }
+        for ((pwSrc, pwVal) in pwOrder) {
+            addCand(pwSrc, pwVal, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.U32_BE_UID_BE)
+            addCand(pwSrc, pwVal, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.U32_LE_UID_LE)
+            addCand(pwSrc, pwVal, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.BCD4_UID_BE)
+            if (requireUid) {
+                addCand(pwSrc, pwVal, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.U32_LE_UID_BE)
+                addCand(pwSrc, pwVal, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.U32_BE_UID_ZERO)
+            }
+        }
+        if (linkPw != null) {
+            addCand("linkCode", linkPw, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.U32_BE_UID_BE)
+            addCand("linkCode", linkPw, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.HEX4_UID_BE)
+            addCand("linkCode", linkPw, primaryUidPair, com.personal.lingdong.data.ble.BleProtocolCodec.QgjAuthEncoding.ASCII4_UID_BE)
+        }
+
+        val cachedKey = loadQgjAuthStrategyForCar(cid)
+        if (cachedKey != null) {
+            val idx = result.indexOfFirst { it.strategyKey == cachedKey }
+            if (idx > 0) {
+                val preferred = result.removeAt(idx)
+                result.add(0, preferred)
+            }
+        }
+        return result
+    }
+
     fun resolveQgjAuthCandidates(requireUid: Boolean): List<QgjAuthCandidate> {
         val mainPw = blePasswordMain?.trim()?.takeIf { it.isNotBlank() }
         val children = blePasswordChildren.map { it.trim() }.filter { it.isNotBlank() }
