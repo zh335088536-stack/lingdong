@@ -32,3 +32,6 @@
 -dontwarn com.autonavi.**
 -dontwarn com.loc.**
 
+# Suppress compile-only ErrorProne annotations referenced by Tink (androidx.security.crypto)
+-dontwarn com.google.errorprone.annotations.**
+
