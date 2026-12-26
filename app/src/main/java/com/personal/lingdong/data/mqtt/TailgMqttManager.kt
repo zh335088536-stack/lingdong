@@ -608,10 +608,6 @@ class TailgMqttManager(
         }
     }
 
-    private val closeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "lingdong-mqtt-close").apply { isDaemon = true }
-    }
-
     private fun closeClientAsync(target: MqttAsyncClient?) {
         if (target == null) return
         closeExecutor.execute {
@@ -793,6 +789,10 @@ class TailgMqttManager(
     companion object {
         const val DEFAULT_HOST = "excluster4.tailgdd.com"
         const val DEFAULT_TLS_PORT = 6668
+
+        private val closeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "lingdong-mqtt-close").apply { isDaemon = true }
+        }
 
         private fun logServerLeafCertificate(host: String, port: Int, cert: X509Certificate) {
             val cn = extractCommonName(cert) ?: "none"

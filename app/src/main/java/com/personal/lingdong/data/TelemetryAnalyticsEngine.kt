@@ -57,7 +57,8 @@ object TelemetryAnalyticsEngine {
             store.activeChargeStartMs = nowMs
             store.activeChargeStartText = nowText
             store.activeChargeStartSoc = curSoc ?: prevSoc
-            store.activeChargeStartVoltage = curVoltage ?: prevVoltage
+            // 电压跃升触发时记录跃升前的静置电压 prevVoltage 作为基准，避免恒压阶段被误判电压未抬升
+            store.activeChargeStartVoltage = if (voltageJumpUp) prevVoltage else (curVoltage ?: prevVoltage)
         } else if (activeStartMs != null) {
             val startVoltageRef = store.activeChargeStartVoltage
             val stillElevatedVoltage = curVoltage != null && startVoltageRef != null && curVoltage >= startVoltageRef + 0.5
@@ -91,6 +92,7 @@ object TelemetryAnalyticsEngine {
                 val trimmed = events.take(15)
                 store.saveChargingEvents(trimmed)
                 store.clearActiveChargeSession()
+                lastHeuristicChargeActivityMs = 0L
                 // 充电结束后清空过期的旧里程锚点，防止旧锚点把满电 SOC 拉低
                 val curSpec = store.loadBatterySpec()
                 if (curSpec.fullChargeAnchorMileageKm != null) {

@@ -765,7 +765,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 loadTrips()
             }
             } finally {
-                if (carSwitchGeneration.get() == gen) {
+                if (refreshJob === coroutineContext[Job] && carSwitchGeneration.get() == gen) {
                     _dashboardState.update { it.copy(isRefreshing = false) }
                 }
             }
@@ -798,6 +798,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun executeControlTile(tileKey: String, command: VehicleCommand) {
         if (_dashboardState.value.loadingTileKey != null) return
+        val controlGen = carSwitchGeneration.get()
         _dashboardState.update { it.copy(loadingTileKey = tileKey, recentlyCompletedTileKey = null) }
 
         viewModelScope.launch(vmExceptionHandler) {
@@ -834,7 +835,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             showToast("「${command.label}」已通过蓝牙执行 [BLE]")
 
                             delay(1500L)
-                            refreshCarStatusOnly()
+                            refreshCarStatusOnly(controlGen)
                             delay(500L)
                             if (_dashboardState.value.recentlyCompletedTileKey == tileKey) {
                                 _dashboardState.update { it.copy(recentlyCompletedTileKey = null) }
@@ -941,7 +942,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _dashboardState.update { it.copy(loadingTileKey = null) }
                     showToast("$feedback [MQTT]")
                     delay(1600L)
-                    refreshCarStatusOnly()
+                    refreshCarStatusOnly(controlGen)
                     return@launch
                 }
 
@@ -956,9 +957,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
 
                 delay(1800L)
-                val stillWaiting = pendingCommandForReceipt == command
+                val stillWaiting = pendingCommandForReceipt == command && carSwitchGeneration.get() == controlGen
                 if (stillWaiting) {
-                    val refreshed = refreshCarStatusOnly()
+                    val refreshed = refreshCarStatusOnly(controlGen)
                     pendingCommandForReceipt = null
                     if (refreshed != null) {
                         val confirmedMsg = confirmMessageForCommand(command, refreshed)
@@ -1043,8 +1044,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun refreshCarStatusOnly(): CarStatus? {
+    private suspend fun refreshCarStatusOnly(expectedGen: Long = carSwitchGeneration.get()): CarStatus? {
+        if (!store.isLoggedIn() || carSwitchGeneration.get() != expectedGen) return null
         val res = api.getCarStatus(phoneMode = android.os.Build.MODEL)
+        if (!store.isLoggedIn() || carSwitchGeneration.get() != expectedGen) return null
         return if (res is ApiResult.Success) {
             val updatedAt = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
             _dashboardState.update { it.copy(carStatus = res.data, lastUpdatedText = updatedAt) }
@@ -1080,6 +1083,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun selectActiveCar(car: UserCar) {
         val prevCarId = _dashboardState.value.activeCar?.carId ?: store.carId
         val gen = carSwitchGeneration.incrementAndGet()
+        pendingCommandForReceipt = null
         refreshJob?.cancel()
         switchCarJob?.cancel()
         tripsJob?.cancel()
@@ -1540,6 +1544,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(isLoading = false, errorMessage = res.message)
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 DiagnosticLogger.log(DiagCategory.ERROR, "loadTrips crash guard: ${e.javaClass.simpleName}")
                 _tripsState.update { it.copy(isLoading = false, errorMessage = "行程加载异常，请点击重试") }
@@ -1578,6 +1584,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         it.copy(isDetailLoading = false, detailError = res.message)
                     }
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 DiagnosticLogger.log(DiagCategory.ERROR, "openTripDetail crash guard: ${e.javaClass.simpleName}")
                 _tripsState.update { it.copy(isDetailLoading = false, detailError = "轨迹明细加载异常，请重试") }
@@ -1699,6 +1707,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun logout() {
+        carSwitchGeneration.incrementAndGet()
+        pendingCommandForReceipt = null
         pollingJob?.cancel()
         refreshJob?.cancel()
         switchCarJob?.cancel()

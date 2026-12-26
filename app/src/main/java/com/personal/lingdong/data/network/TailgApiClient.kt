@@ -899,9 +899,10 @@ class TailgApiClient(
                     if (cont.isActive) cont.resumeWith(Result.failure(e))
                 }
 
+                @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
                 override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
                     if (cont.isActive) {
-                        cont.resumeWith(Result.success(response))
+                        cont.resume(response) { _, r, _ -> runCatching { r.close() } }
                     } else {
                         runCatching { response.close() }
                     }
@@ -977,6 +978,8 @@ class TailgApiClient(
                     ApiResult.Error(msg.ifBlank { "请求失败（code=$codeStr）" }, codeStr)
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: IOException) {
             DiagnosticLogger.log(DiagCategory.ERROR, "POST $path IO error: ${e.javaClass.simpleName}")
             ApiResult.Error("网络连接失败，请检查网络或 TLS 连接")
@@ -1046,6 +1049,8 @@ class TailgApiClient(
                     ApiResult.Error(msg.ifBlank { "请求失败（code=$codeStr）" }, codeStr)
                 }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: IOException) {
             DiagnosticLogger.log(DiagCategory.ERROR, "POST $path IO error: ${e.javaClass.simpleName}")
             ApiResult.Error("网络连接失败，请检查网络或 TLS 连接")
