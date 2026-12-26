@@ -480,29 +480,40 @@ class TailgApiClient(
             logResponseSchema("app/car/firmVersion", data)
             when (data) {
                 is JsonObject -> {
-                    val central = data.strOrNull("centralVersion")
-                        ?: data.strOrNull("currentVersion")
-                        ?: data.strOrNull("version")
-                        ?: data.strOrNull("mcuVersion")
-                        ?: data.strOrNull("tboxVersion")
-                        ?: "--"
-                    val gpsBle = data.strOrNull("bleVersion")
-                        ?: data.strOrNull("gpsBleVersion")
-                        ?: data.strOrNull("gpsVersion")
-                        ?: data.strOrNull("btVersion")
-                        ?: data.strOrNull("bluetoothVersion")
-                    val smartBleOrEcu = data.strOrNull("centralBleVersion")
-                        ?: data.strOrNull("smartBleVersion")
-                        ?: data.strOrNull("controlBleVersion")
-                        ?: data.strOrNull("ecuBleVersion")
-                        ?: data.strOrNull("motorCtrlVersion")
-                        ?: data.strOrNull("ecuVersion")
+                    fun firstNonBlank(vararg keys: String): String? =
+                        keys.firstNotNullOfOrNull { k ->
+                            data.strOrNull(k)?.trim()?.takeIf { it.isNotEmpty() && it != "--" }
+                        }
+
+                    val central = firstNonBlank(
+                        "centralVersion", "currentVersion", "version", "mcuVersion", "tboxVersion"
+                    ) ?: "--"
+                    val gpsBle = firstNonBlank(
+                        "bleVersion", "gpsBleVersion", "gpsVersion", "btVersion", "bluetoothVersion"
+                    )
+                    // 实测 app/car/firmVersion 返回 {alarmVersion, centralVersion, fxVersion, motorCtrlVersion, bleVersion}
+                    // 其中智能中控蓝牙（如 BB_W851_V1.0.09）通常落在 alarmVersion，空字符串需过滤
+                    val smartBleOrEcu = firstNonBlank(
+                        "alarmVersion",
+                        "centralBleVersion",
+                        "smartBleVersion",
+                        "controlBleVersion",
+                        "ecuBleVersion",
+                        "motorCtrlVersion",
+                        "fxVersion",
+                        "ecuVersion"
+                    )
+                    DiagnosticLogger.log(
+                        DiagCategory.NET,
+                        "firmVersion parsed central=${central != "--"} ble=${gpsBle != null} smartOrEcu=${smartBleOrEcu != null} " +
+                            "(hasAlarm=${firstNonBlank("alarmVersion") != null} hasMotor=${firstNonBlank("motorCtrlVersion") != null} hasFx=${firstNonBlank("fxVersion") != null})"
+                    )
                     ApiResult.Success(
                         FirmVersion(
                             centralVersion = central,
                             bleVersion = gpsBle,
                             motorCtrlVersion = smartBleOrEcu,
-                            latestVersion = data.strOrNull("latestVersion") ?: data.strOrNull("newVersion"),
+                            latestVersion = firstNonBlank("latestVersion", "newVersion"),
                             hasUpdate = data.boolOrFalse("hasUpdate") || data.boolOrFalse("needUpdate")
                         )
                     )

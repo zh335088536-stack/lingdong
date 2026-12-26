@@ -111,20 +111,9 @@ object BleProtocolCodec {
             }
         }
 
-        // 3. 匹配 QGJ GPS/仪表通道 (fe01 + fe02/fe03)
-        serviceMap[BleUuids.SERVICE_QGJ_GPS]?.let { svc ->
-            val hasTxRx = svc.getCharacteristic(BleUuids.CHAR_QGJ_GPS_TX) != null ||
-                svc.getCharacteristic(BleUuids.CHAR_QGJ_GPS_RX) != null
-            if (hasTxRx) {
-                return GattProtocolMatch(
-                    protocol = BleProtocolType.QGJ,
-                    serviceUuidPrefix = shortUuidPrefix(svc.uuid),
-                    variantLabel = "QGJ-GPS"
-                )
-            }
-        }
-
-        // 4. 匹配 78 / 85 帧主通道 (fee5 + feb5/feb6)
+        // 3. 优先匹配 78 / 85 帧主通道 (fee5 + feb5/feb6)
+        // 注意：部分 85 帧中控（如 modelType=3）会同时广播 0000fee5 与 0000fe01(GPS/仪表)，
+        // 因此 fee5 必须排在 fe01 之前，避免被误判为 QGJ-GPS。
         serviceMap[BleUuids.SERVICE_FEE5]?.let { svc ->
             val hasTxRx = svc.getCharacteristic(BleUuids.CHAR_FEB5) != null ||
                 svc.getCharacteristic(BleUuids.CHAR_FEB6) != null
@@ -147,6 +136,19 @@ object BleProtocolCodec {
                     protocol = resolved,
                     serviceUuidPrefix = shortUuidPrefix(svc.uuid),
                     variantLabel = variant
+                )
+            }
+        }
+
+        // 4. 兜底匹配 QGJ GPS/仪表通道 (fe01 + fe02/fe03)
+        serviceMap[BleUuids.SERVICE_QGJ_GPS]?.let { svc ->
+            val hasTxRx = svc.getCharacteristic(BleUuids.CHAR_QGJ_GPS_TX) != null ||
+                svc.getCharacteristic(BleUuids.CHAR_QGJ_GPS_RX) != null
+            if (hasTxRx) {
+                return GattProtocolMatch(
+                    protocol = BleProtocolType.QGJ,
+                    serviceUuidPrefix = shortUuidPrefix(svc.uuid),
+                    variantLabel = "QGJ-GPS"
                 )
             }
         }
