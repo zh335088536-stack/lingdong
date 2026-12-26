@@ -12,6 +12,7 @@ import android.graphics.Typeface
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
+import com.personal.lingdong.LingDongApp
 import com.personal.lingdong.ShortcutExecActivity
 import com.personal.lingdong.data.model.ShortcutChannel
 import com.personal.lingdong.data.model.VehicleCommand
@@ -29,6 +30,7 @@ object ShortcutHelper {
     const val EXTRA_CAR_LABEL = "extra_car_label"
     const val EXTRA_COMMAND_KEY = "extra_command_key"
     const val EXTRA_CHANNEL_KEY = "extra_channel_key"
+    const val EXTRA_EXEC_TOKEN = "extra_exec_token"
 
     fun buildDefaultLabel(command: VehicleCommand, carSuffix: String?, carName: String): String {
         val cleanSuffix = carSuffix?.trim()?.take(4).orEmpty()
@@ -62,12 +64,17 @@ object ShortcutHelper {
 
         val shortcutId = "lingdong_v2_${cleanCarId}_${command.commandKey}_${channel.key}"
 
+        val execToken = (context.applicationContext as? LingDongApp)
+            ?.credentialStore?.getOrCreateShortcutExecToken()
+            ?: SecureCredentialStore(context).getOrCreateShortcutExecToken()
+
         val intent = Intent(context, ShortcutExecActivity::class.java).apply {
             action = ACTION_EXEC_SHORTCUT
             putExtra(EXTRA_CAR_ID, cleanCarId)
             putExtra(EXTRA_CAR_LABEL, finalLabel)
             putExtra(EXTRA_COMMAND_KEY, command.commandKey)
             putExtra(EXTRA_CHANNEL_KEY, channel.key)
+            putExtra(EXTRA_EXEC_TOKEN, execToken)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         }
 

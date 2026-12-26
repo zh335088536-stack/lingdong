@@ -63,7 +63,8 @@ class TailgApiClient(
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
-        .retryOnConnectionFailure(true)
+        .callTimeout(25, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(false)
         .build()
 
     // ==================== 三步鉴权 API 链路 ====================
@@ -257,8 +258,9 @@ class TailgApiClient(
             if (credentialStore.uid.isNullOrBlank() && !carUserId.isNullOrBlank()) {
                 credentialStore.uid = carUserId
             }
-            obj.strOrNull("iccid")?.takeIf { it.isNotBlank() }?.let { credentialStore.iccid = it }
-            obj.strOrNull("iccId")?.takeIf { it.isNotBlank() }?.let { credentialStore.iccid = it }
+            val parsedIccid = obj.strOrNull("iccid")?.takeIf { it.isNotBlank() }
+                ?: obj.strOrNull("iccId")?.takeIf { it.isNotBlank() }
+            credentialStore.iccid = parsedIccid
             ApiResult.Success(status)
         }
     }
@@ -836,17 +838,18 @@ class TailgApiClient(
         apiKey: String
     ): String? = withContext(Dispatchers.IO) {
         if (apiKey.isBlank()) return@withContext null
+        val (gcjLat, gcjLng) = com.personal.lingdong.data.CoordTransform.wgs84ToGcj02(lat, lng)
         val url = when (provider) {
             RegeoProvider.AMAP -> {
                 "https://restapi.amap.com/v3/geocode/regeo".toHttpUrl().newBuilder()
                     .addQueryParameter("key", apiKey)
-                    .addQueryParameter("location", String.format(Locale.US, "%.6f,%.6f", lng, lat))
+                    .addQueryParameter("location", String.format(Locale.US, "%.6f,%.6f", gcjLng, gcjLat))
                     .build()
             }
             RegeoProvider.TENCENT -> {
                 "https://apis.map.qq.com/ws/geocoder/v1/".toHttpUrl().newBuilder()
                     .addQueryParameter("key", apiKey)
-                    .addQueryParameter("location", String.format(Locale.US, "%.6f,%.6f", lat, lng))
+                    .addQueryParameter("location", String.format(Locale.US, "%.6f,%.6f", gcjLat, gcjLng))
                     .build()
             }
         }

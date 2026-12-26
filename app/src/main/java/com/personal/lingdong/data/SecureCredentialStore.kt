@@ -20,6 +20,11 @@ import com.personal.lingdong.data.model.VoltageSocSample
 import com.personal.lingdong.data.model.WidgetSnapshot
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.File
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.UUID
 
 /**
@@ -30,18 +35,68 @@ class SecureCredentialStore(context: Context) {
 
     private val appContext = context.applicationContext
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val listMutationLock = Any()
 
     private val prefs: SharedPreferences by lazy {
-        val masterKey = MasterKey.Builder(appContext)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
+        createEncryptedPrefsWithRecovery()
+    }
 
-        EncryptedSharedPreferences.create(
-            appContext,
-            PREFS_FILE_NAME,
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    private fun createEncryptedPrefsWithRecovery(): SharedPreferences {
+        fun buildVault(): SharedPreferences {
+            val masterKey = MasterKey.Builder(appContext)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                appContext,
+                PREFS_FILE_NAME,
+                masterKey,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        return try {
+            buildVault()
+        } catch (firstErr: Throwable) {
+            // Keystore / Tink 密钥集损坏时绝不降级明文，清理损坏密文库与主密钥后重建加密库
+            runCatching {
+                appContext.deleteSharedPreferences(PREFS_FILE_NAME)
+                val prefsFile = File(appContext.dataDir, "shared_prefs/$PREFS_FILE_NAME.xml")
+                if (prefsFile.exists()) prefsFile.delete()
+                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                if (ks.containsAlias(MasterKey.DEFAULT_MASTER_KEY_ALIAS)) {
+                    ks.deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                }
+            }
+            buildVault()
+        }
+    }
+
+    /**
+     * 每安装实例唯一的 256-bit 随机令牌，用于保护桌面快捷方式与小组件触发 ShortcutExecActivity，
+     * 防止手机上其他无权限第三方 App 伪造 Intent 静默控车。
+     */
+    fun getOrCreateShortcutExecToken(): String {
+        val existing = prefs.getString(KEY_SHORTCUT_EXEC_TOKEN, null)?.takeIf { it.length >= 32 }
+        if (existing != null) return existing
+        synchronized(listMutationLock) {
+            val again = prefs.getString(KEY_SHORTCUT_EXEC_TOKEN, null)?.takeIf { it.length >= 32 }
+            if (again != null) return again
+            val bytes = ByteArray(32)
+            SecureRandom().nextBytes(bytes)
+            val created = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+            prefs.edit().putString(KEY_SHORTCUT_EXEC_TOKEN, created).apply()
+            return created
+        }
+    }
+
+    fun verifyShortcutExecToken(candidate: String?): Boolean {
+        val expected = prefs.getString(KEY_SHORTCUT_EXEC_TOKEN, null)?.takeIf { it.length >= 32 }
+            ?: return false
+        val actual = candidate?.takeIf { it.length >= 32 } ?: return false
+        return MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            actual.toByteArray(Charsets.UTF_8)
         )
     }
 
@@ -164,7 +219,11 @@ class SecureCredentialStore(context: Context) {
         val chemistry = com.personal.lingdong.data.model.BatteryChemistry.fromKey(
             prefs.getString(KEY_BAT_CHEMISTRY, null)
         )
-        val seriesCount = prefs.getInt(KEY_BAT_SERIES_COUNT, -1).takeIf { it in 4..40 }
+        val seriesCount = if (chemistry == com.personal.lingdong.data.model.BatteryChemistry.LEAD_ACID) {
+            null
+        } else {
+            prefs.getInt(KEY_BAT_SERIES_COUNT, -1).takeIf { it in 3..40 }
+        }
         val anchorKm = prefs.getString(KEY_BAT_FULL_ANCHOR_KM, null)?.toDoubleOrNull()
         val anchorSoc = prefs.getInt(KEY_BAT_ANCHOR_SOC, 100).coerceIn(1, 100)
         val fullRangeKm = prefs.getString(KEY_BAT_EST_FULL_RANGE, null)?.toDoubleOrNull()
@@ -191,8 +250,11 @@ class SecureCredentialStore(context: Context) {
             if (spec.fullChargeAnchorV == null) remove(KEY_BAT_FULL_ANCHOR)
             else putString(KEY_BAT_FULL_ANCHOR, spec.fullChargeAnchorV.toString())
             putString(KEY_BAT_CHEMISTRY, spec.chemistry.key)
-            if (spec.cellSeriesCount == null) remove(KEY_BAT_SERIES_COUNT)
-            else putInt(KEY_BAT_SERIES_COUNT, spec.cellSeriesCount.coerceIn(4, 40))
+            if (spec.chemistry == com.personal.lingdong.data.model.BatteryChemistry.LEAD_ACID || spec.cellSeriesCount == null) {
+                remove(KEY_BAT_SERIES_COUNT)
+            } else {
+                putInt(KEY_BAT_SERIES_COUNT, spec.cellSeriesCount.coerceIn(3, 40))
+            }
             if (spec.fullChargeAnchorMileageKm == null) remove(KEY_BAT_FULL_ANCHOR_KM)
             else putString(KEY_BAT_FULL_ANCHOR_KM, spec.fullChargeAnchorMileageKm.toString())
             putInt(KEY_BAT_ANCHOR_SOC, spec.anchorSocPercent.coerceIn(1, 100))
@@ -312,11 +374,13 @@ class SecureCredentialStore(context: Context) {
             if (clean == null) remove(key) else putString(key, clean)
         }.apply()
 
-        val list = loadCachedVehicles().toMutableList()
-        val idx = list.indexOfFirst { it.carId == cid }
-        if (idx >= 0) {
-            list[idx] = list[idx].copy(customAlias = clean)
-            prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
+        synchronized(listMutationLock) {
+            val list = loadCachedVehicles().toMutableList()
+            val idx = list.indexOfFirst { it.carId == cid }
+            if (idx >= 0) {
+                list[idx] = list[idx].copy(customAlias = clean)
+                prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
+            }
         }
     }
 
@@ -378,33 +442,35 @@ class SecureCredentialStore(context: Context) {
         manualProtocolOverride: com.personal.lingdong.data.model.BleProtocolType?,
         updateManual: Boolean
     ) {
-        val list = loadCachedVehicles().toMutableList()
-        val idx = list.indexOfFirst { it.carId == carId }
-        if (idx >= 0) {
-            val prev = list[idx]
-            val nextDetected = detectedProtocol?.key ?: prev.detectedBleProtocolKey
-            val nextFromGatt = if (detectedProtocol != null) detectedFromGatt else prev.detectedFromGatt
-            val nextManual = if (updateManual) manualProtocolOverride?.key else prev.manualBleProtocolKey
-            list[idx] = prev.copy(
-                bleProtocolKey = nextManual ?: nextDetected ?: prev.bleProtocolKey,
-                detectedBleProtocolKey = nextDetected,
-                detectedFromGatt = nextFromGatt,
-                manualBleProtocolKey = nextManual
-            )
-        } else {
-            list.add(
-                com.personal.lingdong.data.model.CachedVehicleProfile(
-                    carId = carId,
-                    carName = carName ?: "我的台铃电动车",
-                    bleProtocolKey = (manualProtocolOverride ?: detectedProtocol)?.key
-                        ?: com.personal.lingdong.data.model.BleProtocolType.FRAME_78.key,
-                    detectedBleProtocolKey = detectedProtocol?.key,
-                    detectedFromGatt = detectedFromGatt,
-                    manualBleProtocolKey = if (updateManual) manualProtocolOverride?.key else null
+        synchronized(listMutationLock) {
+            val list = loadCachedVehicles().toMutableList()
+            val idx = list.indexOfFirst { it.carId == carId }
+            if (idx >= 0) {
+                val prev = list[idx]
+                val nextDetected = detectedProtocol?.key ?: prev.detectedBleProtocolKey
+                val nextFromGatt = if (detectedProtocol != null) detectedFromGatt else prev.detectedFromGatt
+                val nextManual = if (updateManual) manualProtocolOverride?.key else prev.manualBleProtocolKey
+                list[idx] = prev.copy(
+                    bleProtocolKey = nextManual ?: nextDetected ?: prev.bleProtocolKey,
+                    detectedBleProtocolKey = nextDetected,
+                    detectedFromGatt = nextFromGatt,
+                    manualBleProtocolKey = nextManual
                 )
-            )
+            } else {
+                list.add(
+                    com.personal.lingdong.data.model.CachedVehicleProfile(
+                        carId = carId,
+                        carName = carName ?: "我的台铃电动车",
+                        bleProtocolKey = (manualProtocolOverride ?: detectedProtocol)?.key
+                            ?: com.personal.lingdong.data.model.BleProtocolType.FRAME_78.key,
+                        detectedBleProtocolKey = detectedProtocol?.key,
+                        detectedFromGatt = detectedFromGatt,
+                        manualBleProtocolKey = if (updateManual) manualProtocolOverride?.key else null
+                    )
+                )
+            }
+            prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
         }
-        prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
     }
 
     // 多车隔离档案存储（按 carId 独立保存 BLE 协议、MQTT 凭据与固件版本）
@@ -417,42 +483,44 @@ class SecureCredentialStore(context: Context) {
 
     fun upsertCachedVehicle(profile: com.personal.lingdong.data.model.CachedVehicleProfile) {
         if (profile.carId.isBlank()) return
-        val list = loadCachedVehicles().toMutableList()
-        val idx = list.indexOfFirst { it.carId == profile.carId }
-        if (idx >= 0) {
-            val prev = list[idx]
-            list[idx] = prev.copy(
-                carName = profile.carName.ifBlank { prev.carName },
-                customAlias = profile.customAlias ?: prev.customAlias ?: loadCustomCarAlias(profile.carId),
-                frame = profile.frame.ifBlank { prev.frame },
-                imei = profile.imei.ifBlank { prev.imei },
-                imeiGps = profile.imeiGps ?: prev.imeiGps,
-                modelType = profile.modelType ?: prev.modelType,
-                carPhotoUrl = profile.carPhotoUrl ?: prev.carPhotoUrl,
-                bleProtocolKey = profile.bleProtocolKey.ifBlank { prev.bleProtocolKey },
-                detectedBleProtocolKey = profile.detectedBleProtocolKey ?: prev.detectedBleProtocolKey,
-                detectedFromGatt = profile.detectedFromGatt || prev.detectedFromGatt,
-                manualBleProtocolKey = profile.manualBleProtocolKey ?: prev.manualBleProtocolKey,
-                controlChannelModeKey = profile.controlChannelModeKey ?: prev.controlChannelModeKey,
-                bleMac = profile.bleMac ?: prev.bleMac,
-                bleName = profile.bleName ?: prev.bleName,
-                blePasswordMain = profile.blePasswordMain ?: prev.blePasswordMain,
-                blePasswordChildren = profile.blePasswordChildren.ifEmpty { prev.blePasswordChildren },
-                bleLinkCode = profile.bleLinkCode ?: prev.bleLinkCode,
-                carUserId = profile.carUserId ?: prev.carUserId,
-                shareCarFlag = profile.shareCarFlag || prev.shareCarFlag,
-                mqHost = profile.mqHost ?: prev.mqHost,
-                mqPort = profile.mqPort ?: prev.mqPort,
-                mqUsername = profile.mqUsername ?: prev.mqUsername,
-                mqPassword = profile.mqPassword ?: prev.mqPassword,
-                centralVersion = profile.centralVersion ?: prev.centralVersion,
-                bleVersion = profile.bleVersion ?: prev.bleVersion,
-                motorCtrlVersion = profile.motorCtrlVersion ?: prev.motorCtrlVersion
-            )
-        } else {
-            list.add(profile)
+        synchronized(listMutationLock) {
+            val list = loadCachedVehicles().toMutableList()
+            val idx = list.indexOfFirst { it.carId == profile.carId }
+            if (idx >= 0) {
+                val prev = list[idx]
+                list[idx] = prev.copy(
+                    carName = profile.carName.ifBlank { prev.carName },
+                    customAlias = profile.customAlias ?: prev.customAlias ?: loadCustomCarAlias(profile.carId),
+                    frame = profile.frame.ifBlank { prev.frame },
+                    imei = profile.imei.ifBlank { prev.imei },
+                    imeiGps = profile.imeiGps ?: prev.imeiGps,
+                    modelType = profile.modelType ?: prev.modelType,
+                    carPhotoUrl = profile.carPhotoUrl ?: prev.carPhotoUrl,
+                    bleProtocolKey = profile.bleProtocolKey.ifBlank { prev.bleProtocolKey },
+                    detectedBleProtocolKey = profile.detectedBleProtocolKey ?: prev.detectedBleProtocolKey,
+                    detectedFromGatt = profile.detectedFromGatt || prev.detectedFromGatt,
+                    manualBleProtocolKey = profile.manualBleProtocolKey ?: prev.manualBleProtocolKey,
+                    controlChannelModeKey = profile.controlChannelModeKey ?: prev.controlChannelModeKey,
+                    bleMac = profile.bleMac ?: prev.bleMac,
+                    bleName = profile.bleName ?: prev.bleName,
+                    blePasswordMain = profile.blePasswordMain ?: prev.blePasswordMain,
+                    blePasswordChildren = profile.blePasswordChildren.ifEmpty { prev.blePasswordChildren },
+                    bleLinkCode = profile.bleLinkCode ?: prev.bleLinkCode,
+                    carUserId = profile.carUserId ?: prev.carUserId,
+                    shareCarFlag = profile.shareCarFlag || prev.shareCarFlag,
+                    mqHost = profile.mqHost ?: prev.mqHost,
+                    mqPort = profile.mqPort ?: prev.mqPort,
+                    mqUsername = profile.mqUsername ?: prev.mqUsername,
+                    mqPassword = profile.mqPassword ?: prev.mqPassword,
+                    centralVersion = profile.centralVersion ?: prev.centralVersion,
+                    bleVersion = profile.bleVersion ?: prev.bleVersion,
+                    motorCtrlVersion = profile.motorCtrlVersion ?: prev.motorCtrlVersion
+                )
+            } else {
+                list.add(profile)
+            }
+            prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
         }
-        prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
     }
 
     fun saveOfflineCarStatus(cache: com.personal.lingdong.data.model.OfflineCarStatusCache) {
@@ -613,7 +681,7 @@ class SecureCredentialStore(context: Context) {
             if (status.carName.isNotBlank()) putString(KEY_CAR_NAME, status.carName)
             if (status.frame.isNotBlank()) putString(KEY_FRAME, status.frame)
             if (status.imei.isNotBlank()) putString(KEY_IMEI, status.imei)
-            status.imeiGps?.takeIf { it.isNotBlank() }?.let { putString(KEY_IMEI_GPS, it) }
+            if (status.imeiGps.isNullOrBlank()) remove(KEY_IMEI_GPS) else putString(KEY_IMEI_GPS, status.imeiGps.trim())
             status.modelType?.let { putInt(KEY_MODEL_TYPE, it) }
             // 严格覆盖或清理 MQTT 通道参数，防止切换到无云端通道的车辆时串用旧车 broker/账号
             if (status.mqHost.isNullOrBlank()) remove(KEY_MQ_HOST) else putString(KEY_MQ_HOST, status.mqHost.trim())
@@ -642,9 +710,9 @@ class SecureCredentialStore(context: Context) {
 
             putBoolean(KEY_SHARE_CAR_FLAG, status.shareCarFlag)
             val officialMac = com.personal.lingdong.data.model.normalizeBleMac(status.bleMac)
+            val wasAutoSynced = prefs.getBoolean(KEY_BLE_AUTO_SYNCED, false)
             if (officialMac != null) {
                 val existingMac = prefs.getString(KEY_BLE_MAC, null)
-                val wasAutoSynced = prefs.getBoolean(KEY_BLE_AUTO_SYNCED, false)
                 if (existingMac.isNullOrBlank() || wasAutoSynced) {
                     putString(KEY_BLE_MAC, officialMac)
                     putString(
@@ -653,6 +721,11 @@ class SecureCredentialStore(context: Context) {
                     )
                     putBoolean(KEY_BLE_AUTO_SYNCED, true)
                 }
+            } else if (wasAutoSynced) {
+                // 切到无官方 BLE MAC 的车辆时清除自动同步的旧车 MAC，防止跨车误连
+                remove(KEY_BLE_MAC)
+                remove(KEY_BLE_NAME)
+                putBoolean(KEY_BLE_AUTO_SYNCED, false)
             }
         }.apply()
 
@@ -993,6 +1066,7 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_VOLTAGE_MILEAGE_SAMPLES = "voltage_mileage_samples_json"
         private const val KEY_CONTROL_LOGS = "control_logs_json"
         private const val KEY_WIDGET_SNAPSHOT = "widget_snapshot_json"
+        private const val KEY_SHORTCUT_EXEC_TOKEN = "shortcut_exec_secret_token"
 
         fun maskPhone(phone: String): String {
             val digits = phone.filter { it.isDigit() }

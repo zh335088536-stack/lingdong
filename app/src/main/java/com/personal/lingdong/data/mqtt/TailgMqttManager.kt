@@ -156,33 +156,36 @@ class TailgMqttManager(
         val cleanedHost = normalizeHost(host) ?: DEFAULT_HOST
         val resolvedPort = port?.takeIf { it > 0 } ?: DEFAULT_TLS_PORT
         val brokerUri = "ssl://$cleanedHost:$resolvedPort"
-        val endpointKey = "$brokerUri|$targetImei|${username.orEmpty()}"
+        val passHash = password.orEmpty().hashCode()
+        val endpointKey = "$brokerUri|$targetImei|${username.orEmpty()}|$passHash"
 
         val gen: Long
+        val oldClient: MqttAsyncClient?
         synchronized(connectLock) {
             // 防重入：若同一目标正在建连或已连接（且非用户手动强刷），直接复用避免并发双实例
             val existingClient = client
             val sameEndpoint = activeEndpointKey == endpointKey
-            if (sameEndpoint && (isConnecting || existingClient?.isConnected == true)) {
+            if (!userInitiated && sameEndpoint && (isConnecting || existingClient?.isConnected == true)) {
                 DiagnosticLogger.log(
                     DiagCategory.MQTT,
-                    "connect skipped (re-entrant guard): isConnecting=$isConnecting isConnected=${existingClient?.isConnected == true} userInitiated=$userInitiated"
+                    "connect skipped (re-entrant guard): isConnecting=$isConnecting isConnected=${existingClient?.isConnected == true}"
                 )
-                if (userInitiated && existingClient?.isConnected == true) {
-                    feedbackListener("实时通道已连接")
-                }
+                return
+            }
+            if (userInitiated && sameEndpoint && existingClient?.isConnected == true) {
+                feedbackListener("实时通道已连接")
                 return
             }
 
-            // 递增连接代数并彻底关闭旧实例（包含仍在握手中的旧客户端）
+            // 递增连接代数并摘除旧实例，释放锁后异步关闭避免阻塞调用线程/死锁
             gen = connectionGeneration.incrementAndGet()
             isConnecting = true
             activeEndpointKey = endpointKey
             activeImei = targetImei
-            val oldClient = client
+            oldClient = client
             client = null
-            closeClientSafely(oldClient)
         }
+        closeClientAsync(oldClient)
 
         val safeUid = uid?.takeIf { it.isNotBlank() } ?: "0"
         val rand3 = Random.nextInt(0, 1000).toString().padStart(3, '0')
@@ -211,20 +214,27 @@ class TailgMqttManager(
             )
         }
 
+        var createdClient: MqttAsyncClient? = null
         try {
             val mqttClient = MqttAsyncClient(brokerUri, clientId, MemoryPersistence())
-            synchronized(connectLock) {
+            createdClient = mqttClient
+            val stale = synchronized(connectLock) {
                 if (connectionGeneration.get() != gen) {
-                    closeClientSafely(mqttClient)
-                    return
+                    true
+                } else {
+                    client = mqttClient
+                    false
                 }
-                client = mqttClient
+            }
+            if (stale) {
+                closeClientAsync(mqttClient)
+                return
             }
 
             mqttClient.setCallback(object : MqttCallbackExtended {
                 override fun connectComplete(reconnect: Boolean, serverURI: String?) {
                     if (connectionGeneration.get() != gen) {
-                        closeClientSafely(mqttClient)
+                        closeClientAsync(mqttClient)
                         return
                     }
                     isConnecting = false
@@ -313,7 +323,7 @@ class TailgMqttManager(
             mqttClient.connect(options, null, object : IMqttActionListener {
                 override fun onSuccess(asyncActionToken: IMqttToken?) {
                     if (connectionGeneration.get() != gen) {
-                        closeClientSafely(mqttClient)
+                        closeClientAsync(mqttClient)
                         return
                     }
                     isConnecting = false
@@ -325,10 +335,19 @@ class TailgMqttManager(
 
                 override fun onFailure(asyncActionToken: IMqttToken?, exception: Throwable?) {
                     if (connectionGeneration.get() != gen) {
-                        closeClientSafely(mqttClient)
+                        closeClientAsync(mqttClient)
                         return
                     }
-                    isConnecting = false
+                    synchronized(connectLock) {
+                        if (connectionGeneration.get() == gen) {
+                            isConnecting = false
+                            if (client === mqttClient) {
+                                client = null
+                                activeEndpointKey = null
+                            }
+                        }
+                    }
+                    closeClientAsync(mqttClient)
                     val reason = classifyMqttFailure(exception, cleanedHost, resolvedPort)
                     DiagnosticLogger.log(
                         DiagCategory.ERROR,
@@ -339,8 +358,17 @@ class TailgMqttManager(
                 }
             })
         } catch (e: Exception) {
+            synchronized(connectLock) {
+                if (connectionGeneration.get() == gen) {
+                    isConnecting = false
+                    if (client === createdClient) {
+                        client = null
+                        activeEndpointKey = null
+                    }
+                }
+            }
+            closeClientAsync(createdClient)
             if (connectionGeneration.get() == gen) {
-                isConnecting = false
                 val reason = classifyMqttFailure(e, cleanedHost, resolvedPort)
                 DiagnosticLogger.log(
                     DiagCategory.ERROR,
@@ -488,12 +516,33 @@ class TailgMqttManager(
         }
     }
 
+    fun isConnectedTo(expectedImei: String?, expectedHost: String? = null, expectedPort: Int? = null): Boolean {
+        val cleanImei = expectedImei?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        synchronized(connectLock) {
+            val c = client ?: return false
+            if (!c.isConnected || activeImei != cleanImei) return false
+            if (!expectedHost.isNullOrBlank()) {
+                val uri = "ssl://${normalizeHost(expectedHost) ?: DEFAULT_HOST}:${expectedPort?.takeIf { it > 0 } ?: DEFAULT_TLS_PORT}"
+                if (activeEndpointKey?.startsWith("$uri|$cleanImei|") != true) return false
+            }
+            return true
+        }
+    }
+
     fun sendCommand(
         command: VehicleCommand,
+        expectedImei: String? = null,
         onComplete: (success: Boolean, feedback: String) -> Unit
     ) {
-        val mqttClient = client
-        val imei = activeImei
+        val (mqttClient, imei) = synchronized(connectLock) {
+            client to activeImei
+        }
+        val cleanExpected = expectedImei?.trim()?.takeIf { it.isNotBlank() }
+        if (cleanExpected != null && imei != cleanExpected) {
+            DiagnosticLogger.log(DiagCategory.MQTT, "sendCommand(${command.commandKey}) rejected: activeImei mismatch")
+            onComplete(false, "实时通道与当前目标车辆不匹配，请稍后重试")
+            return
+        }
         if (mqttClient == null || !mqttClient.isConnected || imei.isNullOrBlank()) {
             DiagnosticLogger.log(DiagCategory.MQTT, "sendCommand(${command.commandKey}) skipped: disconnected")
             onComplete(false, "MQTT 通道未连接，请先在「我的」页建立实时通道")
@@ -539,10 +588,17 @@ class TailgMqttManager(
             client = null
             activeImei = null
         }
-        closeClientSafely(existing)
+        closeClientAsync(existing)
         _state.update {
             it.copy(state = MqttConnectionState.HTTP_FALLBACK, statusNote = "当前仅 HTTP 轮询")
         }
+    }
+
+    private fun closeClientAsync(target: MqttAsyncClient?) {
+        if (target == null) return
+        Thread({
+            closeClientSafely(target)
+        }, "lingdong-mqtt-close").start()
     }
 
     private fun closeClientSafely(target: MqttAsyncClient?) {

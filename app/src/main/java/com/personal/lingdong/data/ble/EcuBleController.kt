@@ -94,13 +94,23 @@ object EcuBleController {
 
         val connDef = CompletableDeferred<Boolean>()
         val discDef = CompletableDeferred<Boolean>()
-        var descDef: CompletableDeferred<Int>? = null
-        var writeDef: CompletableDeferred<Int>? = null
-        var readDef: CompletableDeferred<ByteArray?>? = null
-        var expectedVariant: BleProtocolCodec.QgjVariant? = null
-        var expectedCmdId = -1
-        var ackDef: CompletableDeferred<BleProtocolCodec.QgjFrame>? = null
+        val descRef = java.util.concurrent.atomic.AtomicReference<CompletableDeferred<Int>?>(null)
+        val writeRef = java.util.concurrent.atomic.AtomicReference<CompletableDeferred<Int>?>(null)
+        val readRef = java.util.concurrent.atomic.AtomicReference<CompletableDeferred<ByteArray?>?>(null)
+        data class PendingAck(
+            val variant: BleProtocolCodec.QgjVariant,
+            val expectedCmdId: Int,
+            val deferred: CompletableDeferred<BleProtocolCodec.QgjFrame?>
+        )
+        val ackRef = java.util.concurrent.atomic.AtomicReference<PendingAck?>(null)
         val isConnected = AtomicBoolean(false)
+
+        fun failPendingOnDisconnect() {
+            descRef.getAndSet(null)?.complete(-1)
+            writeRef.getAndSet(null)?.complete(-1)
+            readRef.getAndSet(null)?.complete(null)
+            ackRef.getAndSet(null)?.deferred?.complete(null)
+        }
 
         val callback = object : BluetoothGattCallback() {
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -112,6 +122,7 @@ object EcuBleController {
                     isConnected.set(false)
                     connDef.complete(false)
                     discDef.complete(false)
+                    failPendingOnDisconnect()
                 }
             }
 
@@ -120,11 +131,11 @@ object EcuBleController {
             }
 
             override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                descDef?.complete(status)
+                descRef.getAndSet(null)?.complete(status)
             }
 
             override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-                writeDef?.complete(status)
+                writeRef.getAndSet(null)?.complete(status)
             }
 
             override fun onCharacteristicRead(
@@ -133,7 +144,7 @@ object EcuBleController {
                 value: ByteArray,
                 status: Int
             ) {
-                readDef?.complete(if (status == BluetoothGatt.GATT_SUCCESS) value.copyOf() else null)
+                readRef.getAndSet(null)?.complete(if (status == BluetoothGatt.GATT_SUCCESS) value.copyOf() else null)
             }
 
             @Suppress("DEPRECATION")
@@ -144,7 +155,7 @@ object EcuBleController {
                 status: Int
             ) {
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                    readDef?.complete(if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value?.copyOf() else null)
+                    readRef.getAndSet(null)?.complete(if (status == BluetoothGatt.GATT_SUCCESS) characteristic.value?.copyOf() else null)
                 }
             }
 
@@ -166,9 +177,10 @@ object EcuBleController {
 
             private fun handleNotify(value: ByteArray) {
                 val parsed = BleProtocolCodec.parseQgjFrame(value) ?: return
-                val v = expectedVariant ?: return
-                if (parsed.matches(v, expectedCmdId)) {
-                    ackDef?.complete(parsed)
+                val pending = ackRef.get() ?: return
+                if (parsed.matches(pending.variant, pending.expectedCmdId)) {
+                    ackRef.compareAndSet(pending, null)
+                    pending.deferred.complete(parsed)
                 }
             }
         }
@@ -209,7 +221,7 @@ object EcuBleController {
 
             suspend fun writeRaw(ch: BluetoothGattCharacteristic, bytes: ByteArray): Boolean {
                 val wDef = CompletableDeferred<Int>()
-                writeDef = wDef
+                writeRef.set(wDef)
                 val wt = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
                     BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 } else {
@@ -233,14 +245,14 @@ object EcuBleController {
 
             suspend fun readRaw(ch: BluetoothGattCharacteristic): ByteArray? {
                 val rDef = CompletableDeferred<ByteArray?>()
-                readDef = rDef
+                readRef.set(rDef)
                 if (!runCatching { gatt.readCharacteristic(ch) }.getOrDefault(false)) return null
                 return withTimeoutOrNull(OP_TIMEOUT_MS) { rDef.await() }
             }
 
             if (qgjTuple != null) {
                 val (variant, txChar, rxChar) = qgjTuple
-                gatt.setCharacteristicNotification(rxChar, true)
+                runCatching { gatt.setCharacteristicNotification(rxChar, true) }
                 val cccd = rxChar.getDescriptor(BleUuids.CCCD)
                 if (cccd != null) {
                     val cccdVal = if ((rxChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
@@ -249,7 +261,7 @@ object EcuBleController {
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     }
                     val dDef = CompletableDeferred<Int>()
-                    descDef = dDef
+                    descRef.set(dDef)
                     val dReq = runCatching {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                             gatt.writeDescriptor(cccd, cccdVal) == BluetoothStatusCodes.SUCCESS
@@ -267,14 +279,13 @@ object EcuBleController {
                 val candidates = store.resolveQgjAuthCandidatesForCar(carId, variant == BleProtocolCodec.QgjVariant.V2)
                 val loginCmdId = if (variant == BleProtocolCodec.QgjVariant.V2) BleProtocolCodec.QGJ_CMD_V2_LOGIN else BleProtocolCodec.QGJ_CMD_V1_LOGIN
                 val seen = mutableSetOf<String>()
+                var authPassed = false
                 for (cand in candidates) {
                     val frame = BleProtocolCodec.buildQgjLoginFrame(variant, cand.password, cand.uid, cand.encoding) ?: continue
                     val key = frame.joinToString(",") { (it.toInt() and 0xFF).toString() }
                     if (!seen.add(key)) continue
-                    val aDef = CompletableDeferred<BleProtocolCodec.QgjFrame>()
-                    expectedVariant = variant
-                    expectedCmdId = loginCmdId
-                    ackDef = aDef
+                    val aDef = CompletableDeferred<BleProtocolCodec.QgjFrame?>()
+                    ackRef.set(PendingAck(variant, loginCmdId, aDef))
                     if (!writeRaw(txChar, frame)) break
                     val ack = withTimeoutOrNull(OP_TIMEOUT_MS) { aDef.await() }
                     val ok = ack != null && ack.errorCode == null && BleProtocolCodec.isQgjStatusOk(ack.payload)
@@ -282,6 +293,7 @@ object EcuBleController {
                         delay(300L)
                         if (isConnected.get()) {
                             store.saveQgjAuthStrategyForCar(carId, cand.strategyKey)
+                            authPassed = true
                             break
                         } else {
                             break
@@ -289,11 +301,15 @@ object EcuBleController {
                     }
                     if (ack == null || !isConnected.get()) break
                 }
+                if (!authPassed) {
+                    return Result.failure(IllegalStateException("蓝牙鉴权未通过，无法读写 ECU 参数"))
+                }
             }
 
             return block(gatt, fcc1, fbb1, ::readRaw, ::writeRaw)
         } finally {
             runCatching { gatt.disconnect() }
+            delay(80L)
             runCatching { gatt.close() }
         }
     }

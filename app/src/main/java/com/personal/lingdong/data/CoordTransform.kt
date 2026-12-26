@@ -41,6 +41,7 @@ object CoordTransform {
     }
 
     private fun outOfChina(lat: Double, lng: Double): Boolean {
+        if (!lat.isFinite() || !lng.isFinite()) return true
         return lng < 72.004 || lng > 137.8347 || lat < 0.8293 || lat > 55.8271
     }
 

@@ -48,6 +48,7 @@ import com.personal.lingdong.data.DiagCategory
 import com.personal.lingdong.data.DiagnosticLogger
 import com.personal.lingdong.ui.theme.LingDongType
 import com.personal.lingdong.ui.theme.LocalLingDongColors
+import kotlinx.coroutines.launch
 
 /**
  * 内置「自动脱敏调试日志中心」页面：
@@ -68,13 +69,17 @@ fun DiagnosticLogSheet(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val ioScope = androidx.compose.runtime.rememberCoroutineScope()
 
     var selectedFilter by remember { mutableStateOf(DiagCategory.ALL) }
     var refreshTick by remember { mutableIntStateOf(0) }
     var actionHint by remember { mutableStateOf<String?>(null) }
+    var lines by remember { mutableStateOf<List<String>>(emptyList()) }
 
-    val lines = remember(selectedFilter, refreshTick) {
-        DiagnosticLogger.readLines(filter = selectedFilter, maxLines = 250)
+    androidx.compose.runtime.LaunchedEffect(selectedFilter, refreshTick) {
+        lines = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            DiagnosticLogger.readLines(filter = selectedFilter, maxLines = 250)
+        }
     }
 
     ModalBottomSheet(
@@ -184,10 +189,12 @@ fun DiagnosticLogSheet(
                         modifier = Modifier.padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(lines) { line ->
+                        items(lines.size, key = { idx -> "${idx}_${lines[idx].hashCode()}" }) { idx ->
+                            val line = lines[idx]
                             val lineColor = when {
                                 line.contains("[ERROR]") -> colors.danger
                                 line.contains("[MQTT]") -> colors.info
+                                line.contains("[BLE]") -> colors.warning
                                 line.contains("[NET]") -> colors.accentElectric
                                 else -> colors.textSecondary
                             }
@@ -214,9 +221,13 @@ fun DiagnosticLogSheet(
             ) {
                 OutlinedButton(
                     onClick = {
-                        val copyText = DiagnosticLogger.buildCopyText(lastN = 100)
-                        clipboard.setText(AnnotatedString(copyText))
-                        actionHint = "已复制最近 100 行脱敏日志（含设备与版本信息）"
+                        ioScope.launch {
+                            val copyText = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                DiagnosticLogger.buildCopyText(lastN = 100)
+                            }
+                            clipboard.setText(AnnotatedString(copyText))
+                            actionHint = "已复制最近 100 行脱敏日志（含设备与版本信息）"
+                        }
                     },
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
@@ -227,27 +238,31 @@ fun DiagnosticLogSheet(
 
                 Button(
                     onClick = {
-                        val exportFile = DiagnosticLogger.prepareExportTxtFile(context)
-                        if (exportFile != null) {
-                            runCatching {
-                                val uri = FileProvider.getUriForFile(
-                                    context,
-                                    "${context.packageName}.fileprovider",
-                                    exportFile
-                                )
-                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                    type = "text/plain"
-                                    putExtra(Intent.EXTRA_STREAM, uri)
-                                    putExtra(Intent.EXTRA_SUBJECT, "铃动脱敏调试日志")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(Intent.createChooser(shareIntent, "导出脱敏日志 (.txt)"))
-                                actionHint = "已生成脱敏日志文件，请选择分享或保存位置"
-                            }.onFailure {
-                                actionHint = "导出分享调起失败"
+                        ioScope.launch {
+                            val exportFile = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                DiagnosticLogger.prepareExportTxtFile(context)
                             }
-                        } else {
-                            actionHint = "生成导出文件失败"
+                            if (exportFile != null) {
+                                runCatching {
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        exportFile
+                                    )
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        putExtra(Intent.EXTRA_SUBJECT, "铃动脱敏调试日志")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "导出脱敏日志 (.txt)"))
+                                    actionHint = "已生成脱敏日志文件，请选择分享或保存位置"
+                                }.onFailure {
+                                    actionHint = "导出分享调起失败"
+                                }
+                            } else {
+                                actionHint = "生成导出文件失败"
+                            }
                         }
                     },
                     modifier = Modifier.weight(1f),

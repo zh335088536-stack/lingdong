@@ -38,8 +38,8 @@ android {
         applicationId = "com.personal.lingdong"
         minSdk = 29
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.4.3"
+        versionCode = 11
+        versionName = "1.5.0"
 
         ndk {
             // 仅保留主流 64 位 ARM 架构，剔除高德地图 x86/x86_64/armeabi-v7a 冗余 so，显著减小安装包体积

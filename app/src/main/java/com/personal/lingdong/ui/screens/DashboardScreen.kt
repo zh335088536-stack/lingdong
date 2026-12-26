@@ -93,6 +93,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -513,7 +514,7 @@ fun DashboardScreen(
                         }
 
                         // 下半：双通道状态指示胶囊（● 蓝牙 | ● 云端）
-                        val liveBle by com.personal.lingdong.service.BleAutoControlService.liveProximity.collectAsState()
+                        val liveBle by com.personal.lingdong.service.BleAutoControlService.liveProximity.collectAsStateWithLifecycle()
                         val isBleConnectedOrNear = bleSettings.enabled && (liveBle.isGattConnected || liveBle.isNearVehicle)
                         DualChannelStatusPill(
                             bleConnected = isBleConnectedOrNear,
@@ -540,7 +541,7 @@ fun DashboardScreen(
             // ==================== 3. 主次分明控车面板 ====================
             val hasStatus = status != null
             val anyLoading = state.loadingTileKey != null
-            val startActiveGreen = Color(0xFF22C55E)
+            val startActiveGreen = colors.success
 
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 // 上排：2 张宽幅「状态主控大卡」
@@ -792,14 +793,18 @@ fun DashboardScreen(
     }
 }
 
+private val VEHICLE_BRACKET_REGEX = Regex("[（(][^）)]*[）)]")
+private val VEHICLE_MODEL_CODE_REGEX = Regex("[-_\\s]*[A-Z]{2,}[0-9]{2,}.*$")
+private val VEHICLE_EDITION_REGEX = Regex("\\s*(尊享版|高配版|顶配版|标准版|青春版|纪念版|长续航版|智享版|旗舰版|4G版|智能版).*$")
+
 /**
  * 自动裁剪车辆名称中的冗余后缀（如括号版本说明、EBBL24E 等长串型号编码），保持顶部栏简洁干练。
  */
 private fun trimRedundantVehicleSuffix(raw: String): String {
     val cleaned = raw.trim()
-        .replace(Regex("[（(][^）)]*[）)]"), "")
-        .replace(Regex("[-_\\s]*[A-Z]{2,}[0-9]{2,}.*$"), "")
-        .replace(Regex("\\s*(尊享版|高配版|顶配版|标准版|青春版|纪念版|长续航版|智享版|旗舰版|4G版|智能版).*$"), "")
+        .replace(VEHICLE_BRACKET_REGEX, "")
+        .replace(VEHICLE_MODEL_CODE_REGEX, "")
+        .replace(VEHICLE_EDITION_REGEX, "")
         .trim()
     return cleaned.ifBlank { raw.trim() }
 }
@@ -900,8 +905,9 @@ private fun VehicleHeroCutout(
 @Composable
 private fun VehicleHeroFallback(localPhoto: android.graphics.Bitmap?) {
     if (localPhoto != null) {
+        val imageBitmap = remember(localPhoto) { localPhoto.asImageBitmap() }
         Image(
-            bitmap = localPhoto.asImageBitmap(),
+            bitmap = imageBitmap,
             contentDescription = "自定义爱车照片",
             contentScale = ContentScale.Fit,
             modifier = Modifier
@@ -1353,16 +1359,20 @@ private fun FooterMetricCell(
 @Composable
 private fun BreathingOnlinePill(online: Boolean) {
     val colors = LocalLingDongColors.current
-    val infinite = rememberInfiniteTransition(label = "online_dot_pulse")
-    val pulseAlpha by infinite.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "dot_alpha"
-    )
+    val pulseAlpha = if (online) {
+        val infinite = rememberInfiniteTransition(label = "online_dot_pulse")
+        infinite.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1200, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "dot_alpha"
+        ).value
+    } else {
+        1.0f
+    }
     val dotColor = if (online) colors.accentElectric else colors.textTertiary
 
     Surface(

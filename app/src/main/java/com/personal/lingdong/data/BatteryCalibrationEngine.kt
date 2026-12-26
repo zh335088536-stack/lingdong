@@ -113,9 +113,12 @@ object BatteryCalibrationEngine {
     }
 
     fun resolveSeriesCount(spec: BatterySpecConfig): Int {
+        if (spec.chemistry == BatteryChemistry.LEAD_ACID) {
+            return defaultSeriesFor(spec.chemistry, spec.nominalVoltage)
+        }
         val options = seriesOptionsFor(spec.chemistry, spec.nominalVoltage).map { it.first }
         val chosen = spec.cellSeriesCount
-        if (chosen != null && (options.isEmpty() || chosen in options)) {
+        if (chosen != null && options.isNotEmpty() && chosen in options) {
             return chosen
         }
         return defaultSeriesFor(spec.chemistry, spec.nominalVoltage)
@@ -133,7 +136,7 @@ object BatteryCalibrationEngine {
     ): VoltageCalibrationSummary {
         val fullRangeKm = estimateFullChargeRangeKm(spec)
 
-        if (voltage == null || voltage <= 10.0) {
+        if (voltage == null || !voltage.isFinite() || voltage <= 10.0) {
             return VoltageCalibrationSummary(
                 sampleCount = samples.size,
                 calibratedSoc = lastCalibratedSoc ?: officialSoc,
@@ -147,22 +150,31 @@ object BatteryCalibrationEngine {
             voltage = voltage,
             chemistry = spec.chemistry,
             seriesCount = series,
-            fullAnchorV = spec.fullChargeAnchorV
+            fullAnchorV = spec.fullChargeAnchorV?.takeIf { it.isFinite() }
         )
 
         // 基于「满电 100%」或「仪表对齐电量」锚点的里程扣减估算
-        val anchorMileage = spec.fullChargeAnchorMileageKm
+        // 若累计里程已超满电续航 115%，或驻车时实测 OCV 比里程推算高出 >=25%（说明中途已充过电），自动失效旧锚点
+        val anchorMileage = spec.fullChargeAnchorMileageKm?.takeIf { it.isFinite() }
+        val validCurrentKm = currentTotalMileageKm?.takeIf { it.isFinite() }
         val anchorSoc = spec.anchorSocPercent.coerceIn(1, 100).toDouble()
-        val mileageBasedSoc: Double? = if (
+        val rawMileageBasedSoc: Double? = if (
             anchorMileage != null &&
-            currentTotalMileageKm != null &&
-            currentTotalMileageKm >= anchorMileage &&
+            validCurrentKm != null &&
+            validCurrentKm >= anchorMileage &&
             fullRangeKm > 10.0
         ) {
-            val deltaKm = currentTotalMileageKm - anchorMileage
-            (anchorSoc - (deltaKm / fullRangeKm) * 100.0).coerceIn(0.0, 100.0)
+            val deltaKm = validCurrentKm - anchorMileage
+            if (deltaKm > fullRangeKm * 1.15) {
+                null
+            } else {
+                (anchorSoc - (deltaKm / fullRangeKm) * 100.0).coerceIn(0.0, 100.0)
+            }
         } else {
             null
+        }
+        val mileageBasedSoc: Double? = rawMileageBasedSoc?.takeUnless { mSoc ->
+            !isAccOn && !isCharging && (ocvSoc - mSoc) >= 25.0
         }
 
         val seriesTag = if (spec.chemistry == BatteryChemistry.LEAD_ACID) {
@@ -224,7 +236,11 @@ object BatteryCalibrationEngine {
             }
         }
 
-        val finalSoc = resolvedSocDouble.roundToInt().coerceIn(0, 100)
+        val finalSoc = if (resolvedSocDouble.isFinite()) {
+            resolvedSocDouble.roundToInt().coerceIn(0, 100)
+        } else {
+            (lastCalibratedSoc ?: officialSoc ?: 50).coerceIn(0, 100)
+        }
         val calibratedRange = (fullRangeKm * finalSoc / 100.0).coerceAtLeast(0.0)
 
         return VoltageCalibrationSummary(

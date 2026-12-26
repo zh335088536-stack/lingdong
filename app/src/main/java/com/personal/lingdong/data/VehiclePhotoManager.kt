@@ -19,6 +19,7 @@ object VehiclePhotoManager {
 
     private const val FILE_NAME = "car_model_tailg.png"
     private const val MAX_WIDTH_PX = 900
+    private const val MAX_HEIGHT_PX = 1600
 
     fun getPhotoFile(context: Context): File = File(context.filesDir, FILE_NAME)
 
@@ -41,7 +42,7 @@ object VehiclePhotoManager {
             if (srcW <= 0 || srcH <= 0) return@withContext null
 
             var sampleSize = 1
-            while (srcW / (sampleSize * 2) >= MAX_WIDTH_PX) {
+            while (srcW / (sampleSize * 2) >= MAX_WIDTH_PX || srcH / (sampleSize * 2) >= MAX_HEIGHT_PX) {
                 sampleSize *= 2
             }
 
@@ -50,10 +51,15 @@ object VehiclePhotoManager {
                 BitmapFactory.decodeStream(stream, null, decodeOpts)
             } ?: return@withContext null
 
-            val finalBitmap = if (decoded.width > MAX_WIDTH_PX) {
-                val ratio = MAX_WIDTH_PX.toFloat() / decoded.width.toFloat()
-                val targetH = (decoded.height * ratio).roundToInt().coerceAtLeast(1)
-                Bitmap.createScaledBitmap(decoded, MAX_WIDTH_PX, targetH, true).also {
+            val scaleRatio = minOf(
+                MAX_WIDTH_PX.toFloat() / decoded.width.toFloat(),
+                MAX_HEIGHT_PX.toFloat() / decoded.height.toFloat(),
+                1f
+            )
+            val finalBitmap = if (scaleRatio < 1f) {
+                val targetW = (decoded.width * scaleRatio).roundToInt().coerceAtLeast(1)
+                val targetH = (decoded.height * scaleRatio).roundToInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
                     if (it !== decoded) decoded.recycle()
                 }
             } else {
@@ -61,9 +67,15 @@ object VehiclePhotoManager {
             }
 
             val targetFile = getPhotoFile(context)
-            FileOutputStream(targetFile).use { out ->
+            val tmpFile = File(context.filesDir, "$FILE_NAME.tmp")
+            FileOutputStream(tmpFile).use { out ->
                 finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                 out.flush()
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
             }
             finalBitmap
         } catch (_: Exception) {

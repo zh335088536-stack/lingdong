@@ -305,11 +305,10 @@ fun ShortcutManagerSheet(
 
     val nameCounts = vehicleList.groupingBy { it.carName.ifBlank { "台铃电动车" } }.eachCount()
 
-    var selectedCar by remember(vehicleList) { mutableStateOf(vehicleList.first()) }
+    var selectedCarId by remember { mutableStateOf(vehicleList.first().carId) }
+    val selectedCar = vehicleList.firstOrNull { it.carId == selectedCarId } ?: vehicleList.first()
     var selectedChannel by remember(selectedCar.carId) {
-        mutableStateOf(
-            if (selectedCar.supportsCloudMqtt) ShortcutChannel.BLE else ShortcutChannel.BLE
-        )
+        mutableStateOf(ShortcutChannel.BLE)
     }
     var selectedCommand by remember { mutableStateOf(VehicleCommand.START) }
     var customLabel by remember(selectedCar.carId, selectedCommand) {
@@ -355,7 +354,7 @@ fun ShortcutManagerSheet(
                     FilterChip(
                         selected = selectedCar.carId == car.carId,
                         onClick = {
-                            selectedCar = car
+                            selectedCarId = car.carId
                             if (!car.supportsCloudMqtt && selectedChannel == ShortcutChannel.CLOUD) {
                                 selectedChannel = ShortcutChannel.BLE
                             }

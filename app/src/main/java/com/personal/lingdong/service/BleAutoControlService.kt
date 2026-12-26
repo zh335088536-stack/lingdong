@@ -88,7 +88,20 @@ class BleAutoControlService : Service() {
     private var burstRescanJob: Job? = null
     private var gattReconnectJob: Job? = null
     private var activeMonitoredMac: String? = null
+
+    @Volatile
     private var activeGatt: BluetoothGatt? = null
+
+    @Volatile
+    private var cachedBleSettings: BleSettings? = null
+
+    @Volatile
+    private var lastWakeupBurstMs: Long = 0L
+
+    private fun currentBleSettings(): BleSettings =
+        cachedBleSettings ?: (application as LingDongApp).credentialStore.loadBleSettings().also {
+            cachedBleSettings = it
+        }
 
     @Volatile
     private var qgjVariant: BleProtocolCodec.QgjVariant? = null
@@ -114,7 +127,7 @@ class BleAutoControlService : Service() {
     private data class PendingQgjAck(
         val variant: BleProtocolCodec.QgjVariant,
         val expectedCmdId: Int,
-        val deferred: CompletableDeferred<BleProtocolCodec.QgjFrame> = CompletableDeferred()
+        val deferred: CompletableDeferred<BleProtocolCodec.QgjFrame?> = CompletableDeferred()
     )
 
     @Volatile
@@ -222,6 +235,7 @@ class BleAutoControlService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val app = application as LingDongApp
         val settings = app.credentialStore.loadBleSettings()
+        cachedBleSettings = settings
         if (!settings.requiresBackgroundGuard || !hasRequiredPermissions()) {
             DiagnosticLogger.log(
                 DiagCategory.BLE,
@@ -232,14 +246,25 @@ class BleAutoControlService : Service() {
         }
 
         val guardNotification = buildGuardNotification(settings)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID_GUARD,
-                guardNotification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+        val fgStarted = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID_GUARD,
+                    guardNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                )
+            } else {
+                startForeground(NOTIF_ID_GUARD, guardNotification)
+            }
+        }.onFailure { e ->
+            DiagnosticLogger.log(
+                DiagCategory.ERROR,
+                "source=AUTO_BLE startForeground failed: ${e.javaClass.simpleName}"
             )
-        } else {
-            startForeground(NOTIF_ID_GUARD, guardNotification)
+        }.isSuccess
+        if (!fgStarted) {
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         startProximityMonitor(settings, forceRestart = false)
@@ -334,17 +359,22 @@ class BleAutoControlService : Service() {
             "source=AUTO_BLE monitor started autoSynced=${settings.bleMacAutoSynced} scanFilter=MAC_EXACT autoConnectGatt=true rssiThreshold=${settings.rssiThresholdDbm}dBm cooldownSec=${settings.cooldownSeconds} autoUnlock=${settings.autoUnlock} autoStart=${settings.autoStartAfterUnlock} leaveAction=${settings.leaveAction.key}"
         )
 
-        // 离开 / 真正断连检测 + GATT 活跃 RSSI 轮询看门狗
+        // 离开 / 真正断连检测 + GATT 活跃 RSSI 轮询看门狗（使用内存缓存配置，避免高频解密 EncryptedSharedPreferences）
         watchdogJob = scope.launch {
+            var rssiTickCounter = 0
             while (isActive) {
-                delay(3000L)
-                val currentSettings = (application as LingDongApp).credentialStore.loadBleSettings()
+                delay(5000L)
+                val currentSettings = currentBleSettings()
                 if (!currentSettings.requiresBackgroundGuard) {
                     stopSelf()
                     break
                 }
                 if (isGattConnected) {
-                    runCatching { activeGatt?.readRemoteRssi() }
+                    rssiTickCounter++
+                    // 靠近阶段每 5 秒读一次 RSSI，非靠近空闲期每 15 秒读一次，显著降低功耗
+                    if (isNearSessionActive || rssiTickCounter % 3 == 0) {
+                        runCatching { activeGatt?.readRemoteRssi() }
+                    }
                 }
                 val t = System.currentTimeMillis()
                 val awayMs = if (lastNearSignalMs > 0L) t - lastNearSignalMs else Long.MAX_VALUE
@@ -359,7 +389,7 @@ class BleAutoControlService : Service() {
                         isNearVehicle = false,
                         lastRssiDbm = null,
                         isGattConnected = isGattConnected,
-                        isQgjAuthenticated = isQgjAuthenticated
+                        isQgjAuthenticated = isQgjAuthenticated || isFee5Authenticated
                     )
                     DiagnosticLogger.log(
                         DiagCategory.BLE,
@@ -428,20 +458,35 @@ class BleAutoControlService : Service() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun stopFilteredScanOnly() {
+        val cb = scanCallback ?: return
+        scanCallback = null
+        val btManager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        runCatching { btManager?.adapter?.bluetoothLeScanner?.stopScan(cb) }
+    }
+
+    @SuppressLint("MissingPermission")
     private fun triggerWakeupBurstRescan() {
         val pairedMac = activeMonitoredMac ?: return
         if (!hasRequiredPermissions()) return
         if (isGattConnected) {
             runCatching { activeGatt?.readRemoteRssi() }
+            if (isNearSessionActive) return
         } else if (activeGatt == null) {
             connectBackgroundGatt(pairedMac)
         }
+        // 20 秒冷却去重，防止 SCREEN_ON + USER_PRESENT 双广播撞 Android 5 次/30 秒扫描限流
+        val now = System.currentTimeMillis()
+        if (now - lastWakeupBurstMs < 20_000L) return
+        lastWakeupBurstMs = now
         burstRescanJob?.cancel()
         burstRescanJob = scope.launch {
-            startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_LATENCY, "WAKEUP_BURST")
-            delay(WAKEUP_BURST_MS)
-            if (isActive && activeMonitoredMac.equals(pairedMac, ignoreCase = true)) {
-                startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_POWER, "LOW_POWER")
+            if (!isGattConnected) {
+                startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_LATENCY, "WAKEUP_BURST")
+                delay(WAKEUP_BURST_MS)
+                if (isActive && !isGattConnected && activeMonitoredMac.equals(pairedMac, ignoreCase = true)) {
+                    startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_POWER, "LOW_POWER")
+                }
             }
         }
     }
@@ -467,6 +512,8 @@ class BleAutoControlService : Service() {
                 )
                 if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                     isGattConnected = true
+                    // GATT 已连接时暂停 LE 扫描（改用低频 readRemoteRssi），显著降低后台功耗
+                    stopFilteredScanOnly()
                     updateLiveGattState()
                     runCatching { gatt.discoverServices() }
                     runCatching { gatt.readRemoteRssi() }
@@ -474,6 +521,9 @@ class BleAutoControlService : Service() {
                     resetQgjSessionState()
                     isGattConnected = false
                     updateLiveGattState()
+                    if (activeMonitoredMac.equals(pairedMac, ignoreCase = true)) {
+                        startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_POWER, "LOW_POWER")
+                    }
                     if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
                         // GATT_ERROR 133 等异常必须 close 释放客户端资源，再延迟重建 autoConnect 通道
                         if (status != BluetoothGatt.GATT_SUCCESS) {
@@ -490,13 +540,15 @@ class BleAutoControlService : Service() {
                 val services = gatt.services.orEmpty()
                 val app = application as LingDongApp
                 val store = app.credentialStore
-                val currentSettings = store.loadBleSettings()
-                val hint = currentSettings.detectedProtocol ?: BleProtocolCodec.inferPreliminaryProtocol(
-                    modelType = store.modelType,
-                    isThinkRideBLE = null,
-                    linkCode = null,
-                    hasPasswordInfo = false
-                )
+                val currentSettings = currentBleSettings()
+                val hint = currentSettings.manualProtocolOverride
+                    ?: currentSettings.detectedProtocol
+                    ?: BleProtocolCodec.inferPreliminaryProtocol(
+                        modelType = store.modelType,
+                        isThinkRideBLE = null,
+                        linkCode = null,
+                        hasPasswordInfo = false
+                    )
                 val match = BleProtocolCodec.detectProtocolFromGattServices(services, hint)
                 val allPrefixes = services.joinToString(",") { BleProtocolCodec.shortUuidPrefix(it.uuid) }
                 val hasCts1805 = services.any { BleProtocolCodec.shortUuidPrefix(it.uuid).equals("00001805", ignoreCase = true) }
@@ -690,11 +742,12 @@ class BleAutoControlService : Service() {
         qgjRxChar = null
         isQgjNotificationEnabled = false
         isQgjAuthenticated = false
-        pendingDescriptorWrite?.cancel()
+        // 必须 complete(失败哨兵) 而非 cancel()，防止 CancellationException 穿透 withTimeoutOrNull 取消外层控车协程导致 UI 永久锁死
+        pendingDescriptorWrite?.complete(-1)
         pendingDescriptorWrite = null
-        pendingCharWrite?.cancel()
+        pendingCharWrite?.complete(-1)
         pendingCharWrite = null
-        pendingQgjAck?.deferred?.cancel()
+        pendingQgjAck?.deferred?.complete(null)
         pendingQgjAck = null
 
         fee5Engine = null
@@ -703,11 +756,11 @@ class BleAutoControlService : Service() {
         fee5Token = null
         isFee5NotificationEnabled = false
         isFee5Authenticated = false
-        pendingFee5Token?.cancel()
+        pendingFee5Token?.complete("")
         pendingFee5Token = null
-        pendingFee5Auth?.cancel()
+        pendingFee5Auth?.complete(false)
         pendingFee5Auth = null
-        pendingFee5Ack?.deferred?.cancel()
+        pendingFee5Ack?.deferred?.complete(false)
         pendingFee5Ack = null
     }
 
@@ -1124,7 +1177,7 @@ class BleAutoControlService : Service() {
 
         val store = (application as LingDongApp).credentialStore
         val password = store.resolveQgjBlePassword().orEmpty()
-        val uid = store.uid.orEmpty()
+        val uid = store.uid?.takeIf { it.isNotBlank() } ?: store.carUserId.orEmpty()
         val loginFrame = runCatching { engine.buildLogin(token, password, uid) }.getOrNull()
         if (loginFrame == null) {
             DiagnosticLogger.log(
@@ -1250,15 +1303,21 @@ class BleAutoControlService : Service() {
 
             val ackByte = BleProtocolCodec.formatQgjAckByte(ackFrame?.payload)
             val ackStatusOk = ackFrame?.let { it.errorCode == null && BleProtocolCodec.isQgjStatusOk(it.payload) }
-            // QGJ-V2 必须收到车机回执且状态字节为 0x01；QGJ-V1 为 no-reply 命令，写入成功即视为下发
+            val ctrlStayed = if (variant == BleProtocolCodec.QgjVariant.V2 && ackStatusOk == true && ackFrame?.payload?.firstOrNull() == 0x01.toByte()) {
+                delay(300L)
+                isGattConnected
+            } else {
+                true
+            }
+            // QGJ-V2 必须收到车机回执且状态通过（含 0x01 保活校验）；QGJ-V1 为 no-reply 命令，写入成功即视为下发
             val finalOk = if (variant == BleProtocolCodec.QgjVariant.V2) {
-                writeOk && (ackStatusOk == true)
+                writeOk && (ackStatusOk == true) && ctrlStayed
             } else {
                 writeOk && (ackStatusOk ?: true)
             }
             DiagnosticLogger.log(
                 DiagCategory.BLE,
-                "source=AUTO_BLE bleCommandResult channel=BLE variant=$variant cmd=${command.commandKey} writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} ackByte=$ackByte errCode=${ackFrame?.errorCode ?: 0} success=$finalOk"
+                "source=AUTO_BLE bleCommandResult channel=BLE variant=$variant cmd=${command.commandKey} writeOk=$writeOk ackReceived=${ackFrame != null} ackPayloadBytes=${ackFrame?.payload?.size ?: 0} ackByte=$ackByte stayed=$ctrlStayed errCode=${ackFrame?.errorCode ?: 0} success=$finalOk"
             )
             BleCommandResult(
                 success = finalOk,
@@ -1359,7 +1418,7 @@ class BleAutoControlService : Service() {
     }
 
     private fun handleTargetSignal(rssi: Int, source: String) {
-        val currentSettings = (application as LingDongApp).credentialStore.loadBleSettings()
+        val currentSettings = currentBleSettings()
         if (!currentSettings.requiresBackgroundGuard) {
             stopSelf()
             return
@@ -1386,7 +1445,7 @@ class BleAutoControlService : Service() {
                     isNearVehicle = true,
                     lastRssiDbm = rssi,
                     isGattConnected = isGattConnected,
-                    isQgjAuthenticated = isQgjAuthenticated
+                    isQgjAuthenticated = isQgjAuthenticated || isFee5Authenticated
                 )
 
                 if (currentSettings.autoUnlock && wasDisconnectedLongEnough && !isExecutingAutoAction) {
@@ -1433,9 +1492,13 @@ class BleAutoControlService : Service() {
                 val store = app.credentialStore
                 val api = app.apiClient
 
-                // 1. 强状态校验：确认当前确实为“已设防 / 已断电”，避免重复乱发
-                val statusRes = api.getCarStatus(phoneMode = Build.MODEL)
-                val status = (statusRes as? ApiResult.Success)?.data
+                // 1. 状态校验：纯蓝牙模式下不阻塞等云端 HTTP；其他模式限制 2.5 秒超时，避免地库无网阻塞蓝牙解锁
+                val status = if (settings.controlChannelMode == ControlChannelMode.BLE_ONLY) {
+                    null
+                } else {
+                    val statusRes = withTimeoutOrNull(2500L) { api.getCarStatus(phoneMode = Build.MODEL) }
+                    (statusRes as? ApiResult.Success)?.data
+                }
                 val isCurrentlyArmed = status?.defenceStatus
                 val isCurrentlyAccOn = status?.acc
 
@@ -1555,9 +1618,15 @@ class BleAutoControlService : Service() {
                 val store = app.credentialStore
                 val api = app.apiClient
 
-                val status1 = (api.getCarStatus(phoneMode = Build.MODEL) as? ApiResult.Success)?.data
+                val status1 = (withTimeoutOrNull(3000L) { api.getCarStatus(phoneMode = Build.MODEL) } as? ApiResult.Success)?.data
                 if (status1 == null) {
-                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave skipped: carStatus unavailable")
+                    if (settings.leaveAction == BleLeaveAction.NOTIFY_ONLY) {
+                        val msg = "蓝牙已离开超过 ${settings.leaveDelaySeconds} 秒（离线未能核对车况），请确认车辆已锁好"
+                        appendAutoControlLog("离开提醒", "leave_notify", true, "[AUTO_BLE] $msg")
+                        postEventNotification("铃动离开提醒", msg)
+                    } else {
+                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave skipped: carStatus unavailable")
+                    }
                     return@launch
                 }
 
@@ -1834,9 +1903,23 @@ class BleAutoControlService : Service() {
             return activeInstance?.sendBleCommand(command)
         }
 
+        private fun hasRequiredBlePermissions(context: Context): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED &&
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+
         fun syncWithSettings(context: Context, settings: BleSettings) {
             val appCtx = context.applicationContext
+            activeInstance?.cachedBleSettings = settings
             if (settings.requiresBackgroundGuard) {
+                if (!hasRequiredBlePermissions(appCtx)) {
+                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE startService skipped: missing BLE permissions")
+                    return
+                }
                 val intent = Intent(appCtx, BleAutoControlService::class.java)
                 runCatching {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

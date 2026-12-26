@@ -32,13 +32,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,58 +62,18 @@ import com.personal.lingdong.ui.theme.LingDongTheme
 import com.personal.lingdong.ui.theme.LingDongType
 import com.personal.lingdong.ui.theme.LocalLingDongColors
 
-private data class PendingShortcutCommand(
-    val carId: String?,
-    val commandKey: String,
-    val channelKey: String?
-)
-
-private sealed interface DashboardSubPage {
-    data object None : DashboardSubPage
-    data object Trips : DashboardSubPage
-    data class VehicleSettings(val initialSection: String? = null) : DashboardSubPage
-}
-
 class MainActivity : ComponentActivity() {
-    private val pendingShortcutState = mutableStateOf<PendingShortcutCommand?>(null)
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        captureShortcutIntent(intent)
         setContent {
-            val pendingShortcut by pendingShortcutState
-            LingDongRoot(
-                pendingShortcut = pendingShortcut,
-                onConsumeShortcut = { pendingShortcutState.value = null }
-            )
+            LingDongRoot()
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        captureShortcutIntent(intent)
-    }
-
-    private fun captureShortcutIntent(intent: Intent?) {
-        if (intent?.action != ShortcutHelper.ACTION_EXEC_SHORTCUT) return
-        val cmdKey = intent.getStringExtra(ShortcutHelper.EXTRA_COMMAND_KEY).orEmpty()
-        if (cmdKey.isBlank()) return
-        val carId = intent.getStringExtra(ShortcutHelper.EXTRA_CAR_ID)
-        val channelKey = intent.getStringExtra(ShortcutHelper.EXTRA_CHANNEL_KEY)
-        pendingShortcutState.value = PendingShortcutCommand(
-            carId = carId,
-            commandKey = cmdKey,
-            channelKey = channelKey
-        )
     }
 }
 
 @Composable
 private fun LingDongRoot(
-    pendingShortcut: PendingShortcutCommand? = null,
-    onConsumeShortcut: () -> Unit = {},
     viewModel: MainViewModel = viewModel()
 ) {
     val loginState by viewModel.loginState.collectAsStateWithLifecycle()
@@ -119,16 +82,19 @@ private fun LingDongRoot(
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val mqttState by viewModel.mqttState.collectAsStateWithLifecycle()
     val bleScanState by viewModel.bleScanState.collectAsStateWithLifecycle()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    LaunchedEffect(pendingShortcut, loginState.isLoggedIn) {
-        val shortcut = pendingShortcut ?: return@LaunchedEffect
-        if (loginState.isLoggedIn) {
-            viewModel.handleShortcutIntent(
-                carId = shortcut.carId,
-                commandKey = shortcut.commandKey,
-                channelKey = shortcut.channelKey
-            )
-            onConsumeShortcut()
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onAppForegroundChanged(true)
+                Lifecycle.Event.ON_STOP -> viewModel.onAppForegroundChanged(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -157,9 +123,10 @@ private fun LingDongRoot(
         }
 
         val colors = LocalLingDongColors.current
-        // 精简为 2 栏：0 = 车况，1 = 我的
+        // 精简为 2 栏：0 = 车况，1 = 我的；子页面状态使用 rememberSaveable 避免旋转/切深浅色丢失
         var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-        var activeSubPage by remember { mutableStateOf<DashboardSubPage>(DashboardSubPage.None) }
+        var activeSubPageKey by rememberSaveable { mutableStateOf("none") }
+        var vehicleSettingsSection by rememberSaveable { mutableStateOf<String?>(null) }
 
         Box(
             modifier = Modifier
@@ -172,29 +139,29 @@ private fun LingDongRoot(
                     .statusBarsPadding()
                     .navigationBarsPadding()
             ) {
-                when (val sub = activeSubPage) {
-                    is DashboardSubPage.Trips -> {
+                when (activeSubPageKey) {
+                    "trips" -> {
                         TripsScreen(
                             state = tripsState,
+                            activeCarId = dashboardState.activeCar?.carId ?: dashboardState.carStatus?.carId,
                             onLoadTrips = { viewModel.loadTrips() },
                             onPrevMonth = { viewModel.shiftTripMonth(-1) },
                             onNextMonth = { viewModel.shiftTripMonth(1) },
                             onTripClick = viewModel::openTripDetail,
                             onDismissDetail = viewModel::dismissTripDetail,
-                            onBack = { activeSubPage = DashboardSubPage.None }
+                            onBack = { activeSubPageKey = "none" }
                         )
                     }
-                    is DashboardSubPage.VehicleSettings -> {
+                    "vehicle_settings" -> {
                         VehicleSettingsScreen(
                             state = profileState,
                             bleScanState = bleScanState,
-                            initialSection = sub.initialSection,
-                            onConsumeInitialSection = {
-                                if (activeSubPage is DashboardSubPage.VehicleSettings) {
-                                    activeSubPage = DashboardSubPage.VehicleSettings(null)
-                                }
+                            initialSection = vehicleSettingsSection,
+                            onConsumeInitialSection = { vehicleSettingsSection = null },
+                            onBack = {
+                                vehicleSettingsSection = null
+                                activeSubPageKey = "none"
                             },
-                            onBack = { activeSubPage = DashboardSubPage.None },
                             onSaveBatterySpec = viewModel::saveBatterySpec,
                             onMarkFullChargeAnchor = viewModel::markFullChargeAnchor,
                             onAlignDashboardSoc = viewModel::alignBatteryToDashboardSoc,
@@ -211,7 +178,7 @@ private fun LingDongRoot(
                             onWriteBleEcu = viewModel::writeBleEcuState
                         )
                     }
-                    DashboardSubPage.None -> {
+                    else -> {
                         when (selectedTab) {
                             0 -> DashboardScreen(
                                 state = dashboardState,
@@ -226,40 +193,30 @@ private fun LingDongRoot(
                                 onExecuteCommand = viewModel::executeControlTile,
                                 onPinShortcut = viewModel::pinShortcut,
                                 onReconnectMqtt = { viewModel.connectMqtt(userInitiated = true) },
-                                onOpenTrips = { activeSubPage = DashboardSubPage.Trips },
+                                onOpenTrips = { activeSubPageKey = "trips" },
                                 onOpenBleSettings = {
-                                    activeSubPage = DashboardSubPage.VehicleSettings("ble")
+                                    vehicleSettingsSection = "ble"
+                                    activeSubPageKey = "vehicle_settings"
                                 },
                                 onOpenBatterySettings = {
-                                    activeSubPage = DashboardSubPage.VehicleSettings("battery")
+                                    vehicleSettingsSection = "battery"
+                                    activeSubPageKey = "vehicle_settings"
                                 },
                                 onOpenVehicleSettings = {
-                                    activeSubPage = DashboardSubPage.VehicleSettings(null)
+                                    vehicleSettingsSection = null
+                                    activeSubPageKey = "vehicle_settings"
                                 }
                             )
                             else -> Box(modifier = Modifier.padding(bottom = 96.dp)) {
                                 ProfileScreen(
                                     state = profileState,
                                     mqttState = mqttState,
-                                    bleScanState = bleScanState,
                                     onPickVehiclePhoto = viewModel::onVehiclePhotoPicked,
                                     onResetVehiclePhoto = viewModel::resetVehiclePhoto,
                                     onSelectThemeMode = viewModel::setThemeMode,
                                     onSelectAccentPreset = viewModel::setAccentPreset,
-                                    onSaveBatterySpec = viewModel::saveBatterySpec,
-                                    onMarkFullChargeAnchor = viewModel::markFullChargeAnchor,
-                                    onAlignDashboardSoc = viewModel::alignBatteryToDashboardSoc,
-                                    onSaveManualMileage = viewModel::saveManualTotalMileage,
-                                    onClearCalibrationSamples = viewModel::clearVoltageCalibrationSamples,
                                     onSaveRegeoConfig = viewModel::saveRegeoConfig,
                                     onSaveAmapSdkKey = viewModel::saveAmapSdkKey,
-                                    onRefreshFence = viewModel::refreshFenceData,
-                                    onSaveFence = viewModel::saveFenceData,
-                                    onPinShortcut = viewModel::pinShortcut,
-                                    onUpdateBleSettings = viewModel::updateBleSettings,
-                                    onStartBleScan = viewModel::startBleScan,
-                                    onStopBleScan = viewModel::stopBleScan,
-                                    onPairBleDevice = viewModel::pairBleDevice,
                                     onReadBleEcu = viewModel::readBleEcuState,
                                     onWriteBleEcu = viewModel::writeBleEcuState,
                                     onConnectMqtt = { viewModel.connectMqtt(userInitiated = true) },
@@ -274,7 +231,7 @@ private fun LingDongRoot(
             }
 
             // 仅主 Tab 页展示 2 栏浮起式底部导航栏，子页面自动隐藏
-            if (activeSubPage == DashboardSubPage.None) {
+            if (activeSubPageKey == "none") {
                 FloatingCockpitBottomBar(
                     selectedTab = selectedTab,
                     onSelectTab = { selectedTab = it },

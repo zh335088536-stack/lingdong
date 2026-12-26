@@ -13,6 +13,8 @@ import android.bluetooth.le.ScanSettings
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import com.personal.lingdong.data.DiagCategory
 import com.personal.lingdong.data.DiagnosticLogger
@@ -22,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicReference
 
 data class BleScannedDevice(
     val name: String,
@@ -50,7 +53,10 @@ class BleProximityManager(context: Context) {
     private var scanStartMs: Long = 0L
     private val seenAllAddresses = hashSetOf<String>()
     private var targetMacHit: Boolean = false
-    private var activeProbeGatt: BluetoothGatt? = null
+    private val activeProbeGattRef = AtomicReference<BluetoothGatt?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val autoStopScanRunnable = Runnable { stopScan() }
+    private val probeTimeoutRunnable = Runnable { closeProbeGatt() }
 
     fun hasBlePermissions(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -96,7 +102,9 @@ class BleProximityManager(context: Context) {
                 val device = result?.device ?: return
                 val rawAddr = device.address ?: return
                 val normAddr = normalizeBleMac(rawAddr) ?: rawAddr
-                seenAllAddresses.add(normAddr)
+                if (seenAllAddresses.size < 200) {
+                    seenAllAddresses.add(normAddr)
+                }
 
                 val isTarget = normalizedTarget != null && normAddr.equals(normalizedTarget, ignoreCase = true)
                 if (isTarget) {
@@ -148,14 +156,21 @@ class BleProximityManager(context: Context) {
             DiagCategory.BLE,
             "BLE scan started mode=LOW_LATENCY hasTargetMac=${normalizedTarget != null}"
         )
-        runCatching { scanner.startScan(null, scanSettings, callback) }.onFailure { e ->
-            DiagnosticLogger.log(DiagCategory.ERROR, "BLE startScan error: ${e.javaClass.simpleName}")
-            _scanState.update { it.copy(isScanning = false, statusText = "启动扫描失败") }
-        }
+        runCatching { scanner.startScan(null, scanSettings, callback) }
+            .onSuccess {
+                mainHandler.removeCallbacks(autoStopScanRunnable)
+                mainHandler.postDelayed(autoStopScanRunnable, 25_000L)
+            }
+            .onFailure { e ->
+                activeCallback = null
+                DiagnosticLogger.log(DiagCategory.ERROR, "BLE startScan error: ${e.javaClass.simpleName}")
+                _scanState.update { it.copy(isScanning = false, statusText = "启动扫描失败") }
+            }
     }
 
     @SuppressLint("MissingPermission")
     fun stopScan() {
+        mainHandler.removeCallbacks(autoStopScanRunnable)
         val cb = activeCallback ?: return
         activeCallback = null
         val elapsedMs = if (scanStartMs > 0L) System.currentTimeMillis() - scanStartMs else 0L
@@ -190,49 +205,61 @@ class BleProximityManager(context: Context) {
             "BLE GATT probe connecting autoConnect=false preliminaryHint=${preliminaryHint?.key ?: "none"}"
         )
 
-        activeProbeGatt = device.connectGatt(
-            appContext,
-            false,
-            object : BluetoothGattCallback() {
-                override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-                    val elapsedMs = System.currentTimeMillis() - connectStartMs
-                    DiagnosticLogger.log(
-                        DiagCategory.BLE,
-                        "BLE GATT probe stateChange status=$status(${BleProtocolCodec.gattStatusName(status)}) newState=$newState connectMs=$elapsedMs"
-                    )
-                    if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
-                        runCatching { gatt.discoverServices() }
-                    } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
-                        runCatching { gatt.close() }
-                        if (activeProbeGatt === gatt) activeProbeGatt = null
+        val gatt = runCatching {
+            device.connectGatt(
+                appContext,
+                false,
+                object : BluetoothGattCallback() {
+                    override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+                        val elapsedMs = System.currentTimeMillis() - connectStartMs
+                        DiagnosticLogger.log(
+                            DiagCategory.BLE,
+                            "BLE GATT probe stateChange status=$status(${BleProtocolCodec.gattStatusName(status)}) newState=$newState connectMs=$elapsedMs"
+                        )
+                        if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
+                            runCatching { gatt.discoverServices() }
+                        } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                            mainHandler.removeCallbacks(probeTimeoutRunnable)
+                            runCatching { gatt.close() }
+                            activeProbeGattRef.compareAndSet(gatt, null)
+                        }
                     }
-                }
 
-                override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
-                    val elapsedMs = System.currentTimeMillis() - connectStartMs
-                    val services = gatt.services.orEmpty()
-                    val match = BleProtocolCodec.detectProtocolFromGattServices(services, preliminaryHint)
-                    val firstPrefixes = services.take(6).joinToString(",") { BleProtocolCodec.shortUuidPrefix(it.uuid) }
-                    DiagnosticLogger.log(
-                        DiagCategory.BLE,
-                        "BLE GATT probe servicesDiscovered status=$status(${BleProtocolCodec.gattStatusName(status)}) serviceCount=${services.size} matchedProtocol=${match?.protocol?.key ?: "unknown"} variant=${match?.variantLabel ?: "none"} servicePrefix=${match?.serviceUuidPrefix ?: "none"} seenPrefixes=[$firstPrefixes] connectMs=$elapsedMs"
-                    )
-                    if (match != null) {
-                        onDetected(match)
+                    override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+                        mainHandler.removeCallbacks(probeTimeoutRunnable)
+                        val elapsedMs = System.currentTimeMillis() - connectStartMs
+                        val services = gatt.services.orEmpty()
+                        val match = BleProtocolCodec.detectProtocolFromGattServices(services, preliminaryHint)
+                        val firstPrefixes = services.take(6).joinToString(",") { BleProtocolCodec.shortUuidPrefix(it.uuid) }
+                        DiagnosticLogger.log(
+                            DiagCategory.BLE,
+                            "BLE GATT probe servicesDiscovered status=$status(${BleProtocolCodec.gattStatusName(status)}) serviceCount=${services.size} matchedProtocol=${match?.protocol?.key ?: "unknown"} variant=${match?.variantLabel ?: "none"} servicePrefix=${match?.serviceUuidPrefix ?: "none"} seenPrefixes=[$firstPrefixes] connectMs=$elapsedMs"
+                        )
+                        if (match != null) {
+                            onDetected(match)
+                        }
+                        runCatching { gatt.disconnect() }
+                        runCatching { gatt.close() }
+                        activeProbeGattRef.compareAndSet(gatt, null)
                     }
-                    runCatching { gatt.disconnect() }
-                    runCatching { gatt.close() }
-                    if (activeProbeGatt === gatt) activeProbeGatt = null
-                }
-            },
-            BluetoothDevice.TRANSPORT_LE
-        )
+                },
+                BluetoothDevice.TRANSPORT_LE
+            )
+        }.onFailure { e ->
+            DiagnosticLogger.log(DiagCategory.ERROR, "BLE GATT probe connect error: ${e.javaClass.simpleName}")
+        }.getOrNull()
+
+        if (gatt != null) {
+            activeProbeGattRef.set(gatt)
+            mainHandler.removeCallbacks(probeTimeoutRunnable)
+            mainHandler.postDelayed(probeTimeoutRunnable, 10_000L)
+        }
     }
 
     @SuppressLint("MissingPermission")
     fun closeProbeGatt() {
-        val g = activeProbeGatt ?: return
-        activeProbeGatt = null
+        mainHandler.removeCallbacks(probeTimeoutRunnable)
+        val g = activeProbeGattRef.getAndSet(null) ?: return
         runCatching { g.disconnect() }
         runCatching { g.close() }
     }

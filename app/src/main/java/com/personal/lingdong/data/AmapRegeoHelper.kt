@@ -10,6 +10,7 @@ import com.amap.api.services.geocoder.RegeocodeResult
 import com.personal.lingdong.BuildConfig
 import com.personal.lingdong.LingDongApp
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 
 /**
@@ -40,37 +41,43 @@ object AmapRegeoHelper {
 
         val (gcjLat, gcjLng) = CoordTransform.wgs84ToGcj02(lat, lng)
 
-        return suspendCancellableCoroutine { cont ->
-            try {
-                val search = GeocodeSearch(context.applicationContext)
-                search.setOnGeocodeSearchListener(object : GeocodeSearch.OnGeocodeSearchListener {
-                    override fun onRegeocodeSearched(result: RegeocodeResult?, rCode: Int) {
-                        val addr = if (rCode == 1000) {
-                            val regeo = result?.regeocodeAddress
-                            val poi = regeo?.pois?.firstOrNull()?.title?.takeIf { it.isNotBlank() }
-                            val road = regeo?.roads?.firstOrNull()?.name?.takeIf { it.isNotBlank() }
-                            val district = regeo?.district?.takeIf { it.isNotBlank() }
-                            when {
-                                poi != null && district != null -> "$district · $poi"
-                                poi != null -> poi
-                                road != null && district != null -> "$district · $road"
-                                !regeo?.formatAddress.isNullOrBlank() -> regeo?.formatAddress
-                                else -> null
-                            }
-                        } else {
-                            DiagnosticLogger.log(DiagCategory.NET, "AMap GeocodeSearch rCode=$rCode")
-                            null
-                        }
-                        if (cont.isActive) cont.resume(addr)
+        return withTimeoutOrNull(8_000L) {
+            suspendCancellableCoroutine { cont ->
+                try {
+                    val search = GeocodeSearch(context.applicationContext)
+                    cont.invokeOnCancellation {
+                        runCatching { search.setOnGeocodeSearchListener(null) }
                     }
+                    search.setOnGeocodeSearchListener(object : GeocodeSearch.OnGeocodeSearchListener {
+                        override fun onRegeocodeSearched(result: RegeocodeResult?, rCode: Int) {
+                            val addr = if (rCode == 1000) {
+                                val regeo = result?.regeocodeAddress
+                                val poi = regeo?.pois?.firstOrNull()?.title?.takeIf { it.isNotBlank() }
+                                val road = regeo?.roads?.firstOrNull()?.name?.takeIf { it.isNotBlank() }
+                                val district = regeo?.district?.takeIf { it.isNotBlank() }
+                                when {
+                                    poi != null && district != null -> "$district · $poi"
+                                    poi != null -> poi
+                                    road != null && district != null -> "$district · $road"
+                                    !regeo?.formatAddress.isNullOrBlank() -> regeo?.formatAddress
+                                    else -> null
+                                }
+                            } else {
+                                DiagnosticLogger.log(DiagCategory.NET, "AMap GeocodeSearch rCode=$rCode")
+                                null
+                            }
+                            runCatching { search.setOnGeocodeSearchListener(null) }
+                            if (cont.isActive) cont.resume(addr)
+                        }
 
-                    override fun onGeocodeSearched(result: GeocodeResult?, rCode: Int) = Unit
-                })
-                val query = RegeocodeQuery(LatLonPoint(gcjLat, gcjLng), 200f, GeocodeSearch.AMAP)
-                search.getFromLocationAsyn(query)
-            } catch (e: Exception) {
-                DiagnosticLogger.log(DiagCategory.ERROR, "AMap regeo error: ${e.javaClass.simpleName}")
-                if (cont.isActive) cont.resume(null)
+                        override fun onGeocodeSearched(result: GeocodeResult?, rCode: Int) = Unit
+                    })
+                    val query = RegeocodeQuery(LatLonPoint(gcjLat, gcjLng), 200f, GeocodeSearch.AMAP)
+                    search.getFromLocationAsyn(query)
+                } catch (e: Exception) {
+                    DiagnosticLogger.log(DiagCategory.ERROR, "AMap regeo error: ${e.javaClass.simpleName}")
+                    if (cont.isActive) cont.resume(null)
+                }
             }
         }
     }

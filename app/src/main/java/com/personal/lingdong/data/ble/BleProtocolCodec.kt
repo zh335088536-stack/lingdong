@@ -245,13 +245,13 @@ object BleProtocolCodec {
         val pwBytes: ByteArray = when (encoding) {
             QgjAuthEncoding.U32_BE_UID_BE,
             QgjAuthEncoding.U32_BE_UID_ZERO -> {
-                val pwVal = cleanPw.toLongOrNull()?.toInt() ?: return null
-                int32Be(pwVal)
+                val pwLong = cleanPw.toLongOrNull()?.takeIf { it in 0L..0xFFFF_FFFFL } ?: return null
+                int32Be(pwLong.toInt())
             }
             QgjAuthEncoding.U32_LE_UID_LE,
             QgjAuthEncoding.U32_LE_UID_BE -> {
-                val pwVal = cleanPw.toLongOrNull()?.toInt() ?: return null
-                int32Le(pwVal)
+                val pwLong = cleanPw.toLongOrNull()?.takeIf { it in 0L..0xFFFF_FFFFL } ?: return null
+                int32Le(pwLong.toInt())
             }
             QgjAuthEncoding.BCD4_UID_BE -> {
                 if (!cleanPw.all { it.isDigit() }) return null
@@ -279,12 +279,12 @@ object BleProtocolCodec {
             val uidBytes = when (encoding) {
                 QgjAuthEncoding.U32_BE_UID_ZERO -> int32Be(0)
                 QgjAuthEncoding.U32_LE_UID_LE -> {
-                    val uidVal = uidDecimal.trim().toLongOrNull()?.toInt() ?: return null
-                    int32Le(uidVal)
+                    val uidLong = uidDecimal.trim().toLongOrNull()?.takeIf { it in 0L..0xFFFF_FFFFL } ?: return null
+                    int32Le(uidLong.toInt())
                 }
                 else -> {
-                    val uidVal = uidDecimal.trim().toLongOrNull()?.toInt() ?: return null
-                    int32Be(uidVal)
+                    val uidLong = uidDecimal.trim().toLongOrNull()?.takeIf { it in 0L..0xFFFF_FFFFL } ?: return null
+                    int32Be(uidLong.toInt())
                 }
             }
             pwBytes + uidBytes
@@ -362,39 +362,4 @@ object BleProtocolCodec {
         (value ushr 16).toByte(),
         (value ushr 24).toByte()
     )
-
-    fun buildCommandFrame(protocol: BleProtocolType, command: VehicleCommand): ByteArray {
-        val opCode: Byte = when (command) {
-            VehicleCommand.LOCK -> 0x01
-            VehicleCommand.UNLOCK -> 0x02
-            VehicleCommand.START -> 0x03
-            VehicleCommand.STOP -> 0x04
-            VehicleCommand.SEARCH -> 0x05
-            VehicleCommand.OPEN_CUSHION -> 0x06
-        }
-        val frame = when (protocol) {
-            BleProtocolType.FRAME_78 -> {
-                val payload = byteArrayOf(0x78, 0x78, 0x03, 0x10, opCode)
-                payload + xorChecksum(payload) + byteArrayOf(0x0D, 0x0A)
-            }
-            BleProtocolType.FRAME_85 -> {
-                val payload = byteArrayOf(0x85.toByte(), 0x04, 0x20, opCode, 0x00)
-                payload + xorChecksum(payload)
-            }
-            BleProtocolType.QGJ -> {
-                buildQgjControlFrame(QgjVariant.V2, command)
-            }
-        }
-        DiagnosticLogger.log(
-            DiagCategory.BLE,
-            "Built BLE frame protocol=${protocol.key} cmd=${command.commandKey} len=${frame.size}"
-        )
-        return frame
-    }
-
-    private fun xorChecksum(bytes: ByteArray): Byte {
-        var acc = 0
-        for (b in bytes) acc = acc xor (b.toInt() and 0xFF)
-        return (acc and 0xFF).toByte()
-    }
 }

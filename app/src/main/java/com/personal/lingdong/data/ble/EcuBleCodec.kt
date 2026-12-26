@@ -68,9 +68,9 @@ data class EcuState(
     }
 
     fun bits(type: Int): String? = when (type) {
-        EcuBleCodec.TYPE_HDC -> state3.take(2)
-        EcuBleCodec.TYPE_ER -> state2.substring(3, 5)
-        EcuBleCodec.TYPE_PODG -> state2.substring(5, 8)
+        EcuBleCodec.TYPE_HDC -> state3.takeIf { it.length >= 2 }?.take(2)
+        EcuBleCodec.TYPE_ER -> state2.takeIf { it.length >= 5 }?.substring(3, 5)
+        EcuBleCodec.TYPE_PODG -> state2.takeIf { it.length >= 8 }?.substring(5, 8)
         else -> null
     }
 }
@@ -189,8 +189,9 @@ object EcuBleCodec {
 
     fun parseFbb1(rawHex: String): EcuState? {
         val hex = normalize(rawHex)
-        if (hex.length < 30) return null
+        if (hex.length < 30 || hex.length % 2 != 0) return null
         val lengthByte = hex.substring(6, 8).toIntOrNull(16) ?: return null
+        if (lengthByte < 1) return null
         val payloadStart = (lengthByte + 6) * 2
         if (payloadStart + 10 > hex.length) return null
 
@@ -198,10 +199,12 @@ object EcuBleCodec {
         val b5 = bitString(hex, 5) ?: return null
         val b6 = bitString(hex, 6) ?: return null
         val value1 = hex.substring(payloadStart, payloadStart + 2)
+        if (value1.toIntOrNull(16) == null) return null
         val state1 = bitString(hex, lengthByte + 7) ?: return null
         val state2 = bitString(hex, lengthByte + 8) ?: return null
         val state3 = bitString(hex, lengthByte + 9) ?: return null
         val value2 = hex.substring(payloadStart + 8, payloadStart + 10)
+        if (value2.toIntOrNull(16) == null) return null
         val value2Bits = runCatching { bits(value2) }.getOrNull()
 
         val abilities = EcuAbilities(
@@ -274,10 +277,10 @@ object EcuBleCodec {
         val frameHex = when (state.channel) {
             EcuChannel.FCC1 -> FCC1_PREFIX + s1 + s2 + s3
             EcuChannel.FBB1 -> {
-                val v1 = state.value1?.takeIf { it.length == 2 }
-                    ?: throw IllegalStateException("fbb1 缺少 value1，无法写入")
-                val v2 = state.value2?.takeIf { it.length == 2 }
-                    ?: throw IllegalStateException("fbb1 缺少 value2，无法写入")
+                val v1 = state.value1?.takeIf { it.length == 2 && it.toIntOrNull(16) != null }
+                    ?: throw IllegalStateException("fbb1 缺少有效 value1，无法写入")
+                val v2 = state.value2?.takeIf { it.length == 2 && it.toIntOrNull(16) != null }
+                    ?: throw IllegalStateException("fbb1 缺少有效 value2，无法写入")
                 FBB1_PREFIX + v1 + s1 + s2 + s3 + v2
             }
         }

@@ -38,19 +38,25 @@ import com.personal.lingdong.data.model.ShortcutChannel
 import com.personal.lingdong.data.model.VehicleCommand
 import com.personal.lingdong.data.model.normalizeBleMac
 import com.personal.lingdong.data.mqtt.MqttConnectionState
+import com.personal.lingdong.data.mqtt.TailgMqttManager
 import com.personal.lingdong.service.BleAutoControlService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 透明无界面桌面快捷方式执行入口：
@@ -62,28 +68,54 @@ class ShortcutExecActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val app = application as? LingDongApp
+        val actionOk = intent?.action == ShortcutHelper.ACTION_EXEC_SHORTCUT
+        val token = intent?.getStringExtra(ShortcutHelper.EXTRA_EXEC_TOKEN)
+        val tokenOk = app != null && app.credentialStore.verifyShortcutExecToken(token)
+        if (!actionOk || !tokenOk) {
+            DiagnosticLogger.log(
+                DiagCategory.ERROR,
+                "ShortcutExecActivity rejected unauthorized intent (actionOk=$actionOk tokenOk=$tokenOk)"
+            )
+            finish()
+            disableTransitions()
+            return
+        }
+
         val carId = intent?.getStringExtra(ShortcutHelper.EXTRA_CAR_ID)?.trim().orEmpty()
         val carLabel = intent?.getStringExtra(ShortcutHelper.EXTRA_CAR_LABEL)?.trim().orEmpty()
         val commandKey = intent?.getStringExtra(ShortcutHelper.EXTRA_COMMAND_KEY)?.trim().orEmpty()
         val channelKey = intent?.getStringExtra(ShortcutHelper.EXTRA_CHANNEL_KEY)?.trim().orEmpty()
 
-        val app = application as? LingDongApp
-        if (app != null && commandKey.isNotBlank()) {
-            execScope.launch {
-                execMutex.withLock {
-                    executeShortcutSilently(
-                        app = app,
-                        carId = carId,
-                        carLabel = carLabel,
-                        commandKey = commandKey,
-                        channelKey = channelKey
-                    )
+        if (commandKey.isBlank()) {
+            finish()
+            disableTransitions()
+            return
+        }
+
+        // 保持透明无界面 Activity 存活至本次控车执行完成（上限 16s），避免 Android 10-15 App Freezer 冻结进程导致握手中断
+        execScope.launch {
+            try {
+                withTimeoutOrNull(16_000L) {
+                    execMutex.withLock {
+                        executeShortcutSilently(
+                            app = app,
+                            carId = carId,
+                            carLabel = carLabel,
+                            commandKey = commandKey,
+                            channelKey = channelKey
+                        )
+                    }
+                }
+            } finally {
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        finish()
+                        disableTransitions()
+                    }
                 }
             }
         }
-
-        finish()
-        disableTransitions()
     }
 
     private fun disableTransitions() {
@@ -98,11 +130,20 @@ class ShortcutExecActivity : Activity() {
 
     companion object {
         private val execScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        private val execMutex = Mutex()
+        internal val execMutex = Mutex()
         private val mainHandler = Handler(Looper.getMainLooper())
+        private val logTsFormatter: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("MM-dd HH:mm:ss", Locale.CHINA)
+                .withZone(ZoneId.systemDefault())
         private const val BLE_CONNECT_TIMEOUT_MS = 8000L
         private const val BLE_OP_TIMEOUT_MS = 3500L
         private const val MQTT_CONNECT_TIMEOUT_MS = 6000L
+
+        private data class PendingQgjAck(
+            val variant: BleProtocolCodec.QgjVariant,
+            val expectedCmdId: Int,
+            val deferred: CompletableDeferred<BleProtocolCodec.QgjFrame?>
+        )
 
         private fun showToast(context: Context, message: String) {
             mainHandler.post {
@@ -286,16 +327,23 @@ class ShortcutExecActivity : Activity() {
 
             val connectedDef = CompletableDeferred<Boolean>()
             val discoveredDef = CompletableDeferred<Boolean>()
-            var pendingDescDef: CompletableDeferred<Int>? = null
-            var pendingWriteDef: CompletableDeferred<Int>? = null
-            var expectedAckVariant: BleProtocolCodec.QgjVariant? = null
-            var expectedAckCmdId = -1
-            var pendingAckDef: CompletableDeferred<BleProtocolCodec.QgjFrame>? = null
-            var activeFee5Engine: Fee5ProtocolEngine? = null
-            var pendingFee5TokenDef: CompletableDeferred<String>? = null
-            var pendingFee5AuthDef: CompletableDeferred<Boolean>? = null
-            var pendingFee5AckDef: CompletableDeferred<Boolean>? = null
-            val isConnected = java.util.concurrent.atomic.AtomicBoolean(false)
+            val pendingDescRef = AtomicReference<CompletableDeferred<Int>?>(null)
+            val pendingWriteRef = AtomicReference<CompletableDeferred<Int>?>(null)
+            val pendingAckRef = AtomicReference<PendingQgjAck?>(null)
+            val activeFee5EngineRef = AtomicReference<Fee5ProtocolEngine?>(null)
+            val pendingFee5TokenRef = AtomicReference<CompletableDeferred<String?>?>(null)
+            val pendingFee5AuthRef = AtomicReference<CompletableDeferred<Boolean>?>(null)
+            val pendingFee5AckRef = AtomicReference<CompletableDeferred<Boolean>?>(null)
+            val isConnected = AtomicBoolean(false)
+
+            fun failAllPendingOnDisconnect() {
+                pendingDescRef.getAndSet(null)?.complete(-1)
+                pendingWriteRef.getAndSet(null)?.complete(-1)
+                pendingAckRef.getAndSet(null)?.deferred?.complete(null)
+                pendingFee5TokenRef.getAndSet(null)?.complete(null)
+                pendingFee5AuthRef.getAndSet(null)?.complete(false)
+                pendingFee5AckRef.getAndSet(null)?.complete(false)
+            }
 
             val callback = object : BluetoothGattCallback() {
                 override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
@@ -307,6 +355,7 @@ class ShortcutExecActivity : Activity() {
                         isConnected.set(false)
                         connectedDef.complete(false)
                         discoveredDef.complete(false)
+                        failAllPendingOnDisconnect()
                     }
                 }
 
@@ -315,11 +364,11 @@ class ShortcutExecActivity : Activity() {
                 }
 
                 override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
-                    pendingDescDef?.complete(status)
+                    pendingDescRef.getAndSet(null)?.complete(status)
                 }
 
                 override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
-                    pendingWriteDef?.complete(status)
+                    pendingWriteRef.getAndSet(null)?.complete(status)
                 }
 
                 override fun onCharacteristicChanged(
@@ -339,21 +388,22 @@ class ShortcutExecActivity : Activity() {
                 }
 
                 private fun handleNotify(value: ByteArray) {
-                    val fEngine = activeFee5Engine
+                    val fEngine = activeFee5EngineRef.get()
                     if (fEngine != null) {
                         when (val ev = runCatching { fEngine.parseIncoming(value) }.getOrNull()) {
-                            is Fee5Event.Token -> pendingFee5TokenDef?.complete(ev.token)
-                            is Fee5Event.AuthSuccess -> pendingFee5AuthDef?.complete(true)
-                            is Fee5Event.AuthFailed -> pendingFee5AuthDef?.complete(false)
-                            is Fee5Event.Ack -> if (ev.command == command) pendingFee5AckDef?.complete(ev.success)
+                            is Fee5Event.Token -> pendingFee5TokenRef.getAndSet(null)?.complete(ev.token)
+                            is Fee5Event.AuthSuccess -> pendingFee5AuthRef.getAndSet(null)?.complete(true)
+                            is Fee5Event.AuthFailed -> pendingFee5AuthRef.getAndSet(null)?.complete(false)
+                            is Fee5Event.Ack -> if (ev.command == command) pendingFee5AckRef.getAndSet(null)?.complete(ev.success)
                             else -> Unit
                         }
                         return
                     }
                     val parsed = BleProtocolCodec.parseQgjFrame(value) ?: return
-                    val v = expectedAckVariant ?: return
-                    if (parsed.matches(v, expectedAckCmdId)) {
-                        pendingAckDef?.complete(parsed)
+                    val pending = pendingAckRef.get() ?: return
+                    if (parsed.matches(pending.variant, pending.expectedCmdId)) {
+                        pendingAckRef.compareAndSet(pending, null)
+                        pending.deferred.complete(parsed)
                     }
                 }
             }
@@ -387,13 +437,18 @@ class ShortcutExecActivity : Activity() {
                     val store = app.credentialStore
                     val profile = store.findCachedVehicle(carId)
                     val mType = profile?.modelType ?: store.modelType
-                    val proto = if (mType == 1 || mType == 2) BleProtocolType.FRAME_78 else BleProtocolType.FRAME_85
+                    val overrideProto = profile?.manualBleProtocolKey?.let { BleProtocolType.fromKey(it) }
+                        ?: store.loadBleSettings().manualProtocolOverride
+                    val proto = when (overrideProto) {
+                        BleProtocolType.FRAME_78, BleProtocolType.FRAME_85 -> overrideProto
+                        else -> if (mType == 1 || mType == 2) BleProtocolType.FRAME_78 else BleProtocolType.FRAME_85
+                    }
                     val aesKey = Fee5ProtocolKeys.resolveKey(proto, mType)
                         ?: return BleAutoControlService.BleCommandResult(false, "BLE", "未配置 ${proto.label} 协议密钥")
                     val engine = Fee5ProtocolEngine(proto, aesKey)
-                    activeFee5Engine = engine
+                    activeFee5EngineRef.set(engine)
 
-                    gatt.setCharacteristicNotification(feb6Rx, true)
+                    runCatching { gatt.setCharacteristicNotification(feb6Rx, true) }
                     val cccd = feb6Rx.getDescriptor(BleUuids.CCCD)
                         ?: return BleAutoControlService.BleCommandResult(false, "BLE", "缺少蓝牙通知描述符")
                     val cccdVal = if ((feb6Rx.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
@@ -402,7 +457,7 @@ class ShortcutExecActivity : Activity() {
                         BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                     }
                     val descDef = CompletableDeferred<Int>()
-                    pendingDescDef = descDef
+                    pendingDescRef.set(descDef)
                     if (!writeDescriptorCompat(gatt, cccd, cccdVal) ||
                         withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { descDef.await() } != BluetoothGatt.GATT_SUCCESS
                     ) {
@@ -411,7 +466,7 @@ class ShortcutExecActivity : Activity() {
 
                     suspend fun writeRaw(bytes: ByteArray): Boolean {
                         val wDef = CompletableDeferred<Int>()
-                        pendingWriteDef = wDef
+                        pendingWriteRef.set(wDef)
                         val wt = if ((feb5Tx.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
                             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                         } else {
@@ -421,8 +476,8 @@ class ShortcutExecActivity : Activity() {
                         return withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { wDef.await() } == BluetoothGatt.GATT_SUCCESS
                     }
 
-                    val tokDef = CompletableDeferred<String>()
-                    pendingFee5TokenDef = tokDef
+                    val tokDef = CompletableDeferred<String?>()
+                    pendingFee5TokenRef.set(tokDef)
                     if (!writeRaw(engine.buildTokenRequest())) {
                         return BleAutoControlService.BleCommandResult(false, "BLE", "蓝牙 Token 请求写入失败")
                     }
@@ -430,20 +485,30 @@ class ShortcutExecActivity : Activity() {
                         ?: return BleAutoControlService.BleCommandResult(false, "BLE", "等待车端 Token 超时")
 
                     if (engine.requiresLogin) {
-                        val pw = (if (profile?.shareCarFlag == true) profile.blePasswordChildren.firstOrNull() else profile?.blePasswordMain)
-                            ?: store.resolveQgjBlePassword().orEmpty()
-                        val uid = store.uid.orEmpty()
+                        val isTargetActiveCar = carId.isBlank() || carId == store.carId
+                        val pw = (if (profile?.shareCarFlag == true) {
+                            profile.blePasswordChildren.firstOrNull()
+                                ?: profile.blePasswordMain
+                                ?: profile.bleLinkCode
+                        } else {
+                            profile?.blePasswordMain
+                                ?: profile?.blePasswordChildren?.firstOrNull()
+                                ?: profile?.bleLinkCode
+                        }) ?: (if (isTargetActiveCar) store.resolveQgjBlePassword() else null).orEmpty()
+                        val uid = store.uid?.takeIf { it.isNotBlank() }
+                            ?: profile?.carUserId?.takeIf { it.isNotBlank() }
+                            ?: (if (isTargetActiveCar) store.carUserId else null).orEmpty()
                         val loginFrame = runCatching { engine.buildLogin(token, pw, uid) }.getOrNull()
                             ?: return BleAutoControlService.BleCommandResult(false, "BLE", "缺少 85 帧蓝牙密码或 UID")
                         val aDef = CompletableDeferred<Boolean>()
-                        pendingFee5AuthDef = aDef
+                        pendingFee5AuthRef.set(aDef)
                         if (!writeRaw(loginFrame) || withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { aDef.await() } != true) {
                             return BleAutoControlService.BleCommandResult(false, "BLE", "85 帧蓝牙鉴权失败")
                         }
                     }
 
                     val ackDef = CompletableDeferred<Boolean>()
-                    pendingFee5AckDef = ackDef
+                    pendingFee5AckRef.set(ackDef)
                     if (!writeRaw(engine.buildCommand(command, token))) {
                         return BleAutoControlService.BleCommandResult(false, "BLE", "蓝牙控车帧写入失败")
                     }
@@ -462,7 +527,7 @@ class ShortcutExecActivity : Activity() {
                 }
 
                 // 开启 INDICATE / NOTIFY
-                gatt.setCharacteristicNotification(rxChar, true)
+                runCatching { gatt.setCharacteristicNotification(rxChar, true) }
                 val cccd = rxChar.getDescriptor(BleUuids.CCCD)
                     ?: return BleAutoControlService.BleCommandResult(false, "BLE", "缺少蓝牙通知描述符")
                 val cccdVal = if ((rxChar.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE) != 0) {
@@ -471,7 +536,7 @@ class ShortcutExecActivity : Activity() {
                     BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                 }
                 val descDef = CompletableDeferred<Int>()
-                pendingDescDef = descDef
+                pendingDescRef.set(descDef)
                 val descReqOk = writeDescriptorCompat(gatt, cccd, cccdVal)
                 if (!descReqOk || withTimeoutOrNull(BLE_OP_TIMEOUT_MS) { descDef.await() } != BluetoothGatt.GATT_SUCCESS) {
                     return BleAutoControlService.BleCommandResult(false, "BLE", "开启蓝牙通知失败")
@@ -479,11 +544,9 @@ class ShortcutExecActivity : Activity() {
 
                 suspend fun sendFrame(frame: ByteArray, cmdId: Int): Pair<Boolean, BleProtocolCodec.QgjFrame?> {
                     val wDef = CompletableDeferred<Int>()
-                    val aDef = CompletableDeferred<BleProtocolCodec.QgjFrame>()
-                    pendingWriteDef = wDef
-                    expectedAckVariant = variant
-                    expectedAckCmdId = cmdId
-                    pendingAckDef = aDef
+                    val aDef = CompletableDeferred<BleProtocolCodec.QgjFrame?>()
+                    pendingWriteRef.set(wDef)
+                    pendingAckRef.set(PendingQgjAck(variant, cmdId, aDef))
                     val writeType = if ((txChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
                         BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                     } else {
@@ -546,14 +609,20 @@ class ShortcutExecActivity : Activity() {
                 }
                 val (ctrlWOk, ctrlAck) = sendFrame(ctrlFrame, ctrlCmdId)
                 val ctrlAckOk = ctrlAck?.let { it.errorCode == null && BleProtocolCodec.isQgjStatusOk(it.payload) }
+                val ctrlStayed = if (variant == BleProtocolCodec.QgjVariant.V2 && ctrlAckOk == true && ctrlAck.payload.firstOrNull() == 0x01.toByte()) {
+                    delay(300L)
+                    isConnected.get()
+                } else {
+                    true
+                }
                 val finalOk = if (variant == BleProtocolCodec.QgjVariant.V2) {
-                    ctrlWOk && (ctrlAckOk == true)
+                    ctrlWOk && (ctrlAckOk == true) && ctrlStayed
                 } else {
                     ctrlWOk && (ctrlAckOk ?: true)
                 }
                 DiagnosticLogger.log(
                     DiagCategory.BLE,
-                    "SilentShortcut bleCommandResult variant=$variant cmd=${command.commandKey} writeOk=$ctrlWOk ackByte=${BleProtocolCodec.formatQgjAckByte(ctrlAck?.payload)} success=$finalOk"
+                    "SilentShortcut bleCommandResult variant=$variant cmd=${command.commandKey} writeOk=$ctrlWOk ackByte=${BleProtocolCodec.formatQgjAckByte(ctrlAck?.payload)} stayed=$ctrlStayed success=$finalOk"
                 )
                 return BleAutoControlService.BleCommandResult(
                     success = finalOk,
@@ -561,8 +630,11 @@ class ShortcutExecActivity : Activity() {
                     detail = if (finalOk) "「${command.label}」已通过蓝牙静默执行" else "蓝牙指令回执失败"
                 )
             } finally {
-                runCatching { gatt.disconnect() }
-                runCatching { gatt.close() }
+                withContext(NonCancellable) {
+                    runCatching { gatt.disconnect() }
+                    delay(100L)
+                    runCatching { gatt.close() }
+                }
             }
         }
 
@@ -577,43 +649,59 @@ class ShortcutExecActivity : Activity() {
             modelType: Int?,
             command: VehicleCommand
         ): Pair<Boolean, String> {
-            val mqtt = app.mqttManager
             val store = app.credentialStore
             if (host.isNullOrBlank() || (port ?: 0) <= 0 || username.isNullOrBlank()) {
                 return false to "车辆不支持云端通道"
             }
-            if (imei.isNullOrBlank() && imeiGps.isNullOrBlank()) {
+            val targetImei = imeiGps?.trim()?.takeIf { it.isNotBlank() }
+                ?: imei?.trim()?.takeIf { it.isNotBlank() }
+            if (targetImei.isNullOrBlank()) {
                 return false to "缺少车辆 IMEI，请先打开 App 刷新一次"
             }
 
-            mqtt.connect(
-                host = host,
-                port = port,
-                username = username,
-                password = password,
-                imei = imei,
-                imeiGps = imeiGps,
-                uid = store.uid,
-                modelType = modelType
-            )
-            val connected = withTimeoutOrNull(MQTT_CONNECT_TIMEOUT_MS) {
-                while (mqtt.state.value.state != MqttConnectionState.CONNECTED) {
-                    delay(120L)
+            // 若全局长连接恰好连着同一台目标车，直接复用；否则使用独立短生命周期客户端，避免劫持或泄漏全局会话
+            val reuseGlobal = app.mqttManager.isConnectedTo(targetImei, host, port)
+            val mqtt = if (reuseGlobal) app.mqttManager else TailgMqttManager(app)
+            try {
+                if (!reuseGlobal) {
+                    mqtt.connect(
+                        host = host,
+                        port = port,
+                        username = username,
+                        password = password,
+                        imei = imei,
+                        imeiGps = imeiGps,
+                        uid = store.uid,
+                        modelType = modelType
+                    )
+                    val connected = withTimeoutOrNull(MQTT_CONNECT_TIMEOUT_MS) {
+                        while (!mqtt.isConnectedTo(targetImei, host, port)) {
+                            delay(120L)
+                        }
+                        true
+                    } ?: false
+                    if (!connected) {
+                        return false to "云端通道连接超时"
+                    }
                 }
-                true
-            } ?: false
-            if (!connected) {
-                return false to "云端通道连接超时"
-            }
 
-            val resultDef = CompletableDeferred<Pair<Boolean, String>>()
-            mqtt.sendCommand(command) { ok, fb -> resultDef.complete(ok to fb) }
-            return withTimeoutOrNull(3500L) { resultDef.await() } ?: (false to "指令发送超时")
+                val resultDef = CompletableDeferred<Pair<Boolean, String>>()
+                mqtt.sendCommand(command, expectedImei = targetImei) { ok, fb -> resultDef.complete(ok to fb) }
+                val res = withTimeoutOrNull(3500L) { resultDef.await() } ?: (false to "指令发送超时")
+                if (!reuseGlobal && res.first) {
+                    delay(600L)
+                }
+                return res
+            } finally {
+                if (!reuseGlobal) {
+                    mqtt.disconnect()
+                }
+            }
         }
 
         private fun recordControlLog(app: LingDongApp, command: VehicleCommand, success: Boolean, feedback: String) {
             runCatching {
-                val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+                val ts = logTsFormatter.format(Instant.now())
                 val entry = ControlLogEntry(
                     timestamp = ts,
                     commandLabel = command.label,

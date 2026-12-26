@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.widget.RemoteViews
+import com.personal.lingdong.LingDongApp
 import com.personal.lingdong.MainActivity
 import com.personal.lingdong.R
 import com.personal.lingdong.ShortcutExecActivity
@@ -23,16 +24,26 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
-import java.text.SimpleDateFormat
-import java.util.Date
+import kotlinx.coroutines.withTimeoutOrNull
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 const val ACTION_WIDGET_REFRESH = "com.personal.lingdong.widget.ACTION_REFRESH"
 
 object VehicleWidgetUpdater {
 
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val timeFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("HH:mm:ss", Locale.CHINA)
+            .withZone(ZoneId.systemDefault())
+
+    internal fun resolveStore(context: Context): SecureCredentialStore =
+        (context.applicationContext as? LingDongApp)?.credentialStore ?: SecureCredentialStore(context)
+
     fun updateAll(context: Context, isRefreshing: Boolean = false) {
-        val store = SecureCredentialStore(context)
+        val store = resolveStore(context)
         val snapshot = store.loadWidgetSnapshot()
         val manager = AppWidgetManager.getInstance(context)
 
@@ -49,11 +60,12 @@ object VehicleWidgetUpdater {
 
     fun triggerAsyncRefresh(context: Context, provider: AppWidgetProvider) {
         val pendingResult = provider.goAsync()
-        updateAll(context, isRefreshing = true)
 
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        refreshScope.launch {
             try {
-                val store = SecureCredentialStore(context)
+                runCatching { updateAll(context, isRefreshing = true) }
+                val app = context.applicationContext as? LingDongApp
+                val store = app?.credentialStore ?: SecureCredentialStore(context)
                 val current = store.loadWidgetSnapshot()
                 if (!store.isLoggedIn()) {
                     store.saveWidgetSnapshot(
@@ -67,29 +79,34 @@ object VehicleWidgetUpdater {
                     return@launch
                 }
 
-                val api = TailgApiClient(store)
-                val now = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
-                val next = when (val res = api.getCarStatus()) {
+                val api = app?.apiClient ?: TailgApiClient(store)
+                val now = timeFormatter.format(Instant.now())
+                val statusRes = withTimeoutOrNull(8_000L) { api.getCarStatus() }
+                val next = when (statusRes) {
                     is ApiResult.Success -> {
-                        val alias = store.loadCustomCarAlias(res.data.carId)
+                        val alias = store.loadCustomCarAlias(statusRes.data.carId)
                         val accentHex = String.format(Locale.US, "#%06X", (store.accentPreset.darkHex and 0xFFFFFF))
                         WidgetSnapshot(
                             vehicleName = alias
-                                ?: res.data.carName.ifBlank { store.carName ?: "我的台铃电动车" },
-                            soc = res.data.soc,
-                            estimateRange = res.data.estimateRange,
-                            online = res.data.online,
-                            defenceStatus = res.data.defenceStatus,
+                                ?: statusRes.data.carName.ifBlank { store.carName ?: "我的台铃电动车" },
+                            soc = statusRes.data.soc,
+                            estimateRange = statusRes.data.estimateRange,
+                            online = statusRes.data.online,
+                            defenceStatus = statusRes.data.defenceStatus,
                             updatedAtText = now,
                             isLoggedIn = true,
                             accentHex = accentHex
                         )
                     }
-                    is ApiResult.AuthExpired -> current.copy(
-                        isLoggedIn = false,
-                        updatedAtText = "会话已过期"
-                    )
+                    is ApiResult.AuthExpired -> {
+                        store.authorizationToken = null
+                        current.copy(
+                            isLoggedIn = false,
+                            updatedAtText = "会话已过期"
+                        )
+                    }
                     is ApiResult.Error -> current.copy(updatedAtText = "刷新失败 $now")
+                    null -> current.copy(updatedAtText = "刷新超时 $now")
                 }
                 store.saveWidgetSnapshot(next)
                 updateAll(context, isRefreshing = false)
@@ -167,7 +184,7 @@ object VehicleWidgetUpdater {
         views.setOnClickPendingIntent(R.id.widget_root, openAppPi)
 
         // 小组件「寻车」「开座桶」直接走透明静默执行器 ShortcutExecActivity，不弹进主界面
-        val store = SecureCredentialStore(context)
+        val store = resolveStore(context)
         val activeCarId = store.carId.orEmpty()
         val channelMode = store.loadControlChannelModeForCar(activeCarId)
         val preferChannel = if (channelMode == ControlChannelMode.MQTT_ONLY && store.currentCarSupportsCloudMqtt()) {
@@ -175,6 +192,7 @@ object VehicleWidgetUpdater {
         } else {
             ShortcutChannel.BLE
         }
+        val execToken = store.getOrCreateShortcutExecToken()
 
         fun silentActionPi(reqCodeOffset: Int, cmd: VehicleCommand): PendingIntent {
             val intent = Intent(context, ShortcutExecActivity::class.java).apply {
@@ -183,6 +201,7 @@ object VehicleWidgetUpdater {
                 putExtra(ShortcutHelper.EXTRA_CAR_LABEL, "${cmd.label}·${snapshot.vehicleName.take(4)}")
                 putExtra(ShortcutHelper.EXTRA_COMMAND_KEY, cmd.commandKey)
                 putExtra(ShortcutHelper.EXTRA_CHANNEL_KEY, preferChannel.key)
+                putExtra(ShortcutHelper.EXTRA_EXEC_TOKEN, execToken)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
             }
             return PendingIntent.getActivity(
@@ -262,7 +281,7 @@ object VehicleWidgetUpdater {
 
 class VehicleWidget4x2Provider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        val snapshot = SecureCredentialStore(context).loadWidgetSnapshot()
+        val snapshot = VehicleWidgetUpdater.resolveStore(context).loadWidgetSnapshot()
         for (id in appWidgetIds) {
             VehicleWidgetUpdater.render4x2(context, appWidgetManager, id, snapshot, isRefreshing = false)
         }
@@ -278,7 +297,7 @@ class VehicleWidget4x2Provider : AppWidgetProvider() {
 
 class VehicleWidget2x2Provider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        val snapshot = SecureCredentialStore(context).loadWidgetSnapshot()
+        val snapshot = VehicleWidgetUpdater.resolveStore(context).loadWidgetSnapshot()
         for (id in appWidgetIds) {
             VehicleWidgetUpdater.render2x2(context, appWidgetManager, id, snapshot, isRefreshing = false)
         }

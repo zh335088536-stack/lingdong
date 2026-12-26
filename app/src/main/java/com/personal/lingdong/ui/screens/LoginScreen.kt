@@ -20,8 +20,10 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,8 +93,11 @@ fun LoginScreen(
             .imePadding()
             .padding(horizontal = 24.dp, vertical = 20.dp)
     ) {
+        val phoneVisualTransformation = androidx.compose.runtime.remember { PhoneSpacingTransformation() }
         Column(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             // 上半区：纯净黑曜石留白 + 极简双弧能量环徽标
@@ -146,7 +151,7 @@ fun LoginScreen(
                             color = colors.textPrimary
                         ),
                         singleLine = true,
-                        visualTransformation = PhoneSpacingTransformation(),
+                        visualTransformation = phoneVisualTransformation,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         shape = RoundedCornerShape(16.dp),
                         colors = OutlinedTextFieldDefaults.colors(

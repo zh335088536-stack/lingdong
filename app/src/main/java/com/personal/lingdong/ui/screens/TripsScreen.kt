@@ -63,6 +63,7 @@ import java.util.Locale
 @Composable
 fun TripsScreen(
     state: TripsUiState,
+    activeCarId: String? = null,
     onLoadTrips: () -> Unit,
     onPrevMonth: () -> Unit,
     onNextMonth: () -> Unit,
@@ -78,7 +79,7 @@ fun TripsScreen(
         BackHandler(onBack = onBack)
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(activeCarId) {
         if (state.trips.isEmpty() && !state.isLoading && state.errorMessage == null) {
             onLoadTrips()
         }
@@ -420,7 +421,10 @@ fun TripsScreen(
                         }
                         itemsIndexed(
                             items = dayTrips,
-                            key = { index, trip -> "${date}_${index}_${trip.deviceTravelId}" }
+                            key = { index, trip ->
+                                trip.deviceTravelId.takeIf { it.isNotBlank() }
+                                    ?: "${date}_${trip.startTime}_${trip.endTime}_$index"
+                            }
                         ) { _, trip ->
                             TripRowCard(trip = trip, onClick = { onTripClick(trip) })
                         }

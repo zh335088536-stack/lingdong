@@ -6,8 +6,9 @@ import com.personal.lingdong.BuildConfig
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 enum class DiagCategory(val tag: String, val label: String) {
@@ -33,7 +34,11 @@ object DiagnosticLogger {
     private const val MAX_BYTES = 5L * 1024L * 1024L // 5 MB
 
     private val lock = Any()
-    private val tsFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+    private val tsFormatter: DateTimeFormatter =
+        DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
+            .withZone(ZoneId.systemDefault())
+
+    private fun nowFormatted(): String = tsFormatter.format(Instant.now())
 
     @Volatile
     private var appContext: Context? = null
@@ -41,10 +46,18 @@ object DiagnosticLogger {
     @Volatile
     var verboseEnabled: Boolean = false
 
+    private val authBearerRegex = Regex(
+        pattern = """(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}"""
+    )
+    private val passwordInfoObjRegex = Regex(
+        pattern = """(?i)("?passwordInfo"?\s*[:=]\s*)(\{[^{}]*\}|\[[^\[\]]*\])"""
+    )
     private val sensitiveKeyValueRegex = Regex(
-        pattern = """(?i)("?(?:authorization|token|phone|smsCode|imei|imeiGps|vin|frame|iccId|iccid|mqUsername|mqPassword|btPin|password|passwordInfo|linkCode|captchaPassToken|ticket|regeoKey|apiKey)"?\s*[:=]\s*)("[^"]*"|[^\s,}&]+)""",
+        pattern = """(?i)("?(?:authorization|token|phone|smsCode|imei|imeiGps|vin|frame|iccId|iccid|mqUsername|mqPassword|btPin|password|passwordInfo|linkCode|captchaPassToken|ticket|randstr|regeoKey|apiKey|key|uid|userId|macCode)"?\s*[:=]\s*)("[^"]*"|[^\s,}&]+)""",
         option = RegexOption.IGNORE_CASE
     )
+    private val mqttImeiTopicRegex = Regex("""(S_APP/[A-Za-z0-9_]+/)\d{10,20}""")
+    private val bareImeiRegex = Regex("""(?<!\d)\d{15}(?!\d)""")
     private val mobilePhoneRegex = Regex("""(?<!\d)1[3-9]\d{9}(?!\d)""")
     private val fullMacAddressRegex = Regex("""(?i)(?<![0-9a-f:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f:])""")
     private val coordPairRegex = Regex("""(?<!\d)-?\d{1,3}\.\d{4,}\s*[,，]\s*-?\d{1,3}\.\d{4,}(?!\d)""")
@@ -79,12 +92,9 @@ object DiagnosticLogger {
     }
 
     fun log(category: DiagCategory, rawMessage: String, forceWrite: Boolean = false) {
-        if (!forceWrite && !verboseEnabled && category == DiagCategory.INFO) {
-            // 默认精简模式仍记录关键 INFO，但长详细内容由 verbose 控制
-        }
         val ctx = appContext ?: return
         val sanitized = redact(rawMessage)
-        val line = "${tsFormat.format(Date())} [${category.tag}] $sanitized\n"
+        val line = "${nowFormatted()} [${category.tag}] $sanitized\n"
         synchronized(lock) {
             try {
                 val file = getLogFile(ctx)
@@ -106,11 +116,15 @@ object DiagnosticLogger {
 
     fun redact(input: String): String {
         var out = input
+        out = authBearerRegex.replace(out) { m -> "${m.groupValues[1]} <redacted>" }
+        out = passwordInfoObjRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
         out = sensitiveKeyValueRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
+        out = mqttImeiTopicRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
         out = latLngFieldRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
         out = coordPairRegex.replace(out, "<redacted>")
         out = fullMacAddressRegex.replace(out, "<redacted-mac>")
         out = mobilePhoneRegex.replace(out, "<redacted>")
+        out = bareImeiRegex.replace(out, "<redacted-imei>")
         return out
     }
 
@@ -134,7 +148,7 @@ object DiagnosticLogger {
             appendLine("App: ${BuildConfig.APPLICATION_ID} v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("Device: ${Build.BRAND} ${Build.MODEL}")
             appendLine("Android: ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
-            appendLine("ExportedAt: ${tsFormat.format(Date())}")
+            appendLine("ExportedAt: ${nowFormatted()}")
             appendLine("===============================")
         }
     }
@@ -165,6 +179,8 @@ object DiagnosticLogger {
             runCatching {
                 val file = getLogFile(ctx)
                 if (file.exists()) file.writeText("", Charsets.UTF_8)
+                val exportFile = File(File(ctx.filesDir, LOG_DIR), EXPORT_FILE)
+                if (exportFile.exists()) exportFile.delete()
             }
         }
     }

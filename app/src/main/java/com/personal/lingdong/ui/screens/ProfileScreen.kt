@@ -107,59 +107,26 @@ import java.util.Locale
 fun ProfileScreen(
     state: ProfileUiState,
     mqttState: MqttChannelState,
-    bleScanState: BleScanUiState,
     onPickVehiclePhoto: (Uri) -> Unit,
     onResetVehiclePhoto: () -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onSelectAccentPreset: (AccentPreset) -> Unit,
-    onSaveBatterySpec: (BatterySpecConfig) -> Unit,
-    onMarkFullChargeAnchor: () -> Unit = {},
-    onAlignDashboardSoc: (Int) -> Unit = {},
-    onSaveManualMileage: (Double?) -> Unit,
-    onClearCalibrationSamples: () -> Unit,
     onSaveRegeoConfig: (RegeoProvider, String) -> Unit,
     onSaveAmapSdkKey: (String) -> Unit = {},
-    onRefreshFence: () -> Unit,
-    onSaveFence: (enabled: Boolean, lat: Double, lng: Double, radius: Int, timeFr: String, timeTo: String) -> Unit,
-    onPinShortcut: (carId: String, carName: String, command: VehicleCommand, channel: ShortcutChannel) -> Unit,
-    onUpdateBleSettings: (BleSettings) -> Unit,
-    onStartBleScan: () -> Unit,
-    onStopBleScan: () -> Unit,
-    onPairBleDevice: (BleScannedDevice) -> Unit,
     onReadBleEcu: () -> Unit = {},
     onWriteBleEcu: (com.personal.lingdong.data.ble.EcuState) -> Unit = {},
     onConnectMqtt: () -> Unit,
     onDisconnectMqtt: () -> Unit,
     onToggleVerboseLogging: (Boolean) -> Unit,
-    onConfirmLogout: () -> Unit,
-    pendingSection: String? = null,
-    onConsumePendingSection: () -> Unit = {}
+    onConfirmLogout: () -> Unit
 ) {
     val colors = LocalLingDongColors.current
     var showLogoutDialog by remember { mutableStateOf(false) }
     var showPhotoDialog by remember { mutableStateOf(false) }
     var showEcuOtaSheet by remember { mutableStateOf(false) }
-    var showShortcutSheet by remember { mutableStateOf(false) }
-    var showBatterySheet by remember { mutableStateOf(false) }
-    var showFenceSheet by remember { mutableStateOf(false) }
-    var showRecordsSheet by remember { mutableStateOf(false) }
-    var showBleSheet by remember { mutableStateOf(false) }
     var showRegeoDialog by remember { mutableStateOf(false) }
     var showAmapKeyDialog by remember { mutableStateOf(false) }
     var showDiagLogSheet by remember { mutableStateOf(false) }
-
-    LaunchedEffect(pendingSection) {
-        when (pendingSection) {
-            "battery" -> {
-                showBatterySheet = true
-                onConsumePendingSection()
-            }
-            "ble" -> {
-                showBleSheet = true
-                onConsumePendingSection()
-            }
-        }
-    }
 
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -217,71 +184,6 @@ fun ProfileScreen(
             onReadBleEcu = onReadBleEcu,
             onWriteBleEcu = onWriteBleEcu,
             onDismiss = { showEcuOtaSheet = false }
-        )
-    }
-
-    if (showShortcutSheet) {
-        ShortcutManagerSheet(
-            cachedVehicles = state.cachedVehicles,
-            fallbackCarId = state.bikeInfo?.carId.orEmpty(),
-            fallbackCarName = state.bikeInfo?.carName?.ifBlank { "我的台铃电动车" } ?: "我的台铃电动车",
-            onPinShortcut = onPinShortcut,
-            onDismiss = { showShortcutSheet = false }
-        )
-    }
-
-    if (showBatterySheet) {
-        BatteryConfigSheet(
-            spec = state.batterySpec,
-            currentManualKm = state.manualTotalMileageKm,
-            apiMileageKm = state.ridingDetailMileageKm,
-            calibrationSummary = state.calibrationSummary,
-            voltageMileageSamples = state.voltageMileageSamples,
-            onSaveSpec = onSaveBatterySpec,
-            onMarkFullChargeAnchor = onMarkFullChargeAnchor,
-            onAlignDashboardSoc = onAlignDashboardSoc,
-            onSaveManualMileage = onSaveManualMileage,
-            onClearSamples = onClearCalibrationSamples,
-            onDismiss = { showBatterySheet = false }
-        )
-    }
-
-    if (showFenceSheet) {
-        AmapFenceSheet(
-            fence = state.fenceData,
-            fallbackLat = state.currentLat,
-            fallbackLng = state.currentLng,
-            isLoading = state.isLoadingFence,
-            isSaving = state.isSavingFence,
-            feedback = state.fenceFeedback,
-            onRefresh = onRefreshFence,
-            onSave = onSaveFence,
-            onDismiss = { showFenceSheet = false }
-        )
-    }
-
-    if (showRecordsSheet) {
-        RecordsHistorySheet(
-            chargingEvents = state.chargingEvents,
-            isActiveCharging = state.isActiveChargingSession,
-            controlLogs = state.controlLogs,
-            onDismiss = { showRecordsSheet = false }
-        )
-    }
-
-    if (showBleSheet) {
-        BleSettingsSheet(
-            settings = state.bleSettings,
-            carSupportsCloudMqtt = state.currentCarSupportsCloudMqtt,
-            scanState = bleScanState,
-            onUpdateSettings = onUpdateBleSettings,
-            onStartScan = onStartBleScan,
-            onStopScan = onStopBleScan,
-            onPairDevice = onPairBleDevice,
-            onDismiss = {
-                onStopBleScan()
-                showBleSheet = false
-            }
         )
     }
 
@@ -952,20 +854,20 @@ internal fun BatteryConfigSheet(
         selectedLabelColor = colors.accentElectric
     )
 
-    var nominalV by remember { mutableIntStateOf(spec.nominalVoltage) }
-    var autoInferV by remember { mutableStateOf(spec.autoInferredVoltage) }
-    var chemistry by remember { mutableStateOf(spec.chemistry) }
-    var cellSeries by remember { mutableStateOf(spec.cellSeriesCount) }
+    var nominalV by remember(spec.nominalVoltage) { mutableIntStateOf(spec.nominalVoltage) }
+    var autoInferV by remember(spec.autoInferredVoltage) { mutableStateOf(spec.autoInferredVoltage) }
+    var chemistry by remember(spec.chemistry) { mutableStateOf(spec.chemistry) }
+    var cellSeries by remember(spec.cellSeriesCount) { mutableStateOf(spec.cellSeriesCount) }
     var dashboardSocInput by remember { mutableStateOf("") }
-    var preferCalibrated by remember { mutableStateOf(spec.preferCalibratedDisplay) }
-    var capacityInput by remember { mutableStateOf(spec.capacityAh.toString()) }
-    var fullAnchorInput by remember {
+    var preferCalibrated by remember(spec.preferCalibratedDisplay) { mutableStateOf(spec.preferCalibratedDisplay) }
+    var capacityInput by remember(spec.capacityAh) { mutableStateOf(spec.capacityAh.toString()) }
+    var fullAnchorInput by remember(spec.fullChargeAnchorV) {
         mutableStateOf(spec.fullChargeAnchorV?.let { String.format(Locale.US, "%.1f", it) }.orEmpty())
     }
-    var fullRangeInput by remember {
+    var fullRangeInput by remember(spec.estimatedFullRangeKm) {
         mutableStateOf(spec.estimatedFullRangeKm?.let { String.format(Locale.US, "%.0f", it) }.orEmpty())
     }
-    var mileageInput by remember {
+    var mileageInput by remember(currentManualKm, apiMileageKm) {
         mutableStateOf((currentManualKm ?: apiMileageKm)?.let { String.format(Locale.US, "%.1f", it) }.orEmpty())
     }
 
@@ -1562,9 +1464,9 @@ internal fun BleSettingsSheet(
         refreshPermissionStates()
 
         val allGranted = granted.isNotEmpty() && granted.values.all { it }
-        if (allGranted || granted.isEmpty()) {
+        if (allGranted) {
             action?.invoke()
-        } else {
+        } else if (granted.isNotEmpty()) {
             val activity = findActivity(context)
             val deniedPerms = granted.filterValues { !it }.keys
             val permanentlyDenied = activity != null && deniedPerms.any { perm ->
@@ -2387,22 +2289,11 @@ private fun ProfileScreenPreview() {
                 ridingDetailMileageKm = 1245.6
             ),
             mqttState = MqttChannelState(state = MqttConnectionState.CONNECTED, statusNote = "已连接"),
-            bleScanState = BleScanUiState(),
             onPickVehiclePhoto = {},
             onResetVehiclePhoto = {},
             onSelectThemeMode = {},
             onSelectAccentPreset = {},
-            onSaveBatterySpec = {},
-            onSaveManualMileage = {},
-            onClearCalibrationSamples = {},
             onSaveRegeoConfig = { _, _ -> },
-            onRefreshFence = {},
-            onSaveFence = { _, _, _, _, _, _ -> },
-            onPinShortcut = { _, _, _, _ -> },
-            onUpdateBleSettings = {},
-            onStartBleScan = {},
-            onStopBleScan = {},
-            onPairBleDevice = {},
             onConnectMqtt = {},
             onDisconnectMqtt = {},
             onToggleVerboseLogging = {},

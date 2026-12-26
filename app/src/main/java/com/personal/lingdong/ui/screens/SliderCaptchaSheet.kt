@@ -1,7 +1,9 @@
 package com.personal.lingdong.ui.screens
 
 import android.annotation.SuppressLint
+import android.net.Uri
 import android.net.http.SslError
+import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceError
@@ -27,17 +29,22 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.personal.lingdong.ui.theme.LingDongType
 import com.personal.lingdong.ui.theme.LocalLingDongColors
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 01_LOGIN_AND_CAPTCHA_FIX.md 滑块人机校验圆角 ModalBottomSheet：
@@ -57,21 +64,38 @@ fun SliderCaptchaSheet(
 ) {
     val colors = LocalLingDongColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val latestOnTicket by rememberUpdatedState(onTicketReceived)
+    val latestOnError by rememberUpdatedState(onCaptchaError)
     var isLoading by remember { mutableStateOf(true) }
     var inlineError by remember { mutableStateOf<String?>(null) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val webViewHolder = remember { AtomicReference<WebView?>(null) }
     val submittedLock = remember { AtomicBoolean(false) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            val v = webViewHolder.get() ?: return@LifecycleEventObserver
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> runCatching { v.onResume() }
+                Lifecycle.Event.ON_PAUSE -> runCatching { v.onPause() }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            webViewRef?.let { view ->
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            webViewHolder.getAndSet(null)?.let { view ->
                 runCatching {
-                    view.removeJavascriptInterface(JS_BRIDGE_NAME)
                     view.stopLoading()
+                    view.onPause()
+                    view.removeJavascriptInterface(JS_BRIDGE_NAME)
+                    view.webViewClient = WebViewClient()
+                    view.loadUrl("about:blank")
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    view.removeAllViews()
                     view.destroy()
                 }
             }
-            webViewRef = null
         }
     }
 
@@ -127,7 +151,7 @@ fun SliderCaptchaSheet(
                     .height(380.dp),
                 factory = { context ->
                     WebView(context).apply {
-                        webViewRef = this
+                        webViewHolder.set(this)
                         setBackgroundColor(android.graphics.Color.TRANSPARENT)
 
                         settings.apply {
@@ -148,25 +172,34 @@ fun SliderCaptchaSheet(
 
                             @JavascriptInterface
                             fun setError(msg: String?) {
-                                val text = msg?.takeIf { it.isNotBlank() } ?: "滑块验证失败，请重试"
+                                val text = msg
+                                    ?.replace(Regex("[\\r\\n\\t]+"), " ")
+                                    ?.trim()
+                                    ?.take(120)
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: "滑块验证失败，请重试"
                                 post {
                                     inlineError = text
-                                    onCaptchaError(text)
+                                    latestOnError(text)
                                 }
                             }
 
                             @JavascriptInterface
                             fun setSmsInfo(jsonStr: String?) {
-                                if (jsonStr.isNullOrBlank()) return
+                                if (jsonStr.isNullOrBlank() || jsonStr.length > 4096) return
                                 val parsed = runCatching {
                                     Json.parseToJsonElement(jsonStr) as? JsonObject
                                 }.getOrNull() ?: return
 
-                                val ticket = (parsed["ticket"] as? JsonPrimitive)?.content.orEmpty()
-                                val randstr = (parsed["randstr"] as? JsonPrimitive)?.content.orEmpty()
-                                if (ticket.isNotBlank() && randstr.isNotBlank()) {
+                                val ticket = (parsed["ticket"] as? JsonPrimitive)?.content?.trim().orEmpty()
+                                val randstr = (parsed["randstr"] as? JsonPrimitive)?.content?.trim().orEmpty()
+                                if (ticket.isBlank() || ticket.length > 512 || randstr.isBlank() || randstr.length > 128) return
+
+                                post {
+                                    val currentHost = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+                                    if (!isAllowedDomain(currentHost)) return@post
                                     if (submittedLock.compareAndSet(false, true)) {
-                                        post { onTicketReceived(ticket, randstr) }
+                                        latestOnTicket(ticket, randstr)
                                     }
                                 }
                             }
@@ -218,7 +251,13 @@ fun SliderCaptchaSheet(
                             }
                         }
 
-                        loadUrl(captchaUrl)
+                        val safeInitialUrl = runCatching {
+                            val u = Uri.parse(captchaUrl)
+                            val ok = u.scheme.equals("https", ignoreCase = true) &&
+                                isAllowedDomain(u.host?.lowercase().orEmpty())
+                            if (ok) captchaUrl else DEFAULT_CAPTCHA_URL
+                        }.getOrDefault(DEFAULT_CAPTCHA_URL)
+                        loadUrl(safeInitialUrl)
                     }
                 }
             )

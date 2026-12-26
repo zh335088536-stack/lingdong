@@ -41,8 +41,9 @@ class LingDongApp : Application() {
     }
 
     fun applyAmapSdkKey(apiKey: String?) {
-        val clean = apiKey?.trim().orEmpty()
-        if (clean.isBlank()) return
+        val clean = apiKey?.trim()?.takeIf { it.isNotBlank() }
+            ?: BuildConfig.AMAP_API_KEY.takeIf { it.isNotBlank() }
+            ?: ""
         runCatching {
             MapsInitializer.setApiKey(clean)
             ServiceSettings.getInstance().setApiKey(clean)

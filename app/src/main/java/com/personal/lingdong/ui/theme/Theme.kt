@@ -27,6 +27,7 @@ object LingDongTokens {
     val SemanticWarning = Color(0xFFF5B041)
     val SemanticDanger = Color(0xFFF06464)
     val SemanticInfo = Color(0xFF5DA9FF)
+    val SemanticSuccess = Color(0xFF22C55E)
 
     val BgCanvasLight = Color(0xFFF4F6F9)
     val BgSurfaceLight = Color(0xFFFFFFFF)
@@ -35,6 +36,10 @@ object LingDongTokens {
     val TextPrimaryLight = Color(0xFF0D1117)
     val TextSecondaryLight = Color(0xFF5B6574)
     val TextTertiaryLight = Color(0xFF8C96A5)
+    val SemanticWarningLight = Color(0xFFB45309)
+    val SemanticDangerLight = Color(0xFFDC2626)
+    val SemanticInfoLight = Color(0xFF0369A1)
+    val SemanticSuccessLight = Color(0xFF15803D)
 }
 
 @Immutable
@@ -50,7 +55,8 @@ data class LingDongColors(
     val accentGlow: Color,
     val warning: Color,
     val danger: Color,
-    val info: Color
+    val info: Color,
+    val success: Color
 )
 
 private fun buildPalette(dark: Boolean, accent: AccentPreset): LingDongColors {
@@ -69,7 +75,8 @@ private fun buildPalette(dark: Boolean, accent: AccentPreset): LingDongColors {
             accentGlow = glowColor,
             warning = LingDongTokens.SemanticWarning,
             danger = LingDongTokens.SemanticDanger,
-            info = LingDongTokens.SemanticInfo
+            info = LingDongTokens.SemanticInfo,
+            success = LingDongTokens.SemanticSuccess
         )
     } else {
         LingDongColors(
@@ -82,9 +89,10 @@ private fun buildPalette(dark: Boolean, accent: AccentPreset): LingDongColors {
             textTertiary = LingDongTokens.TextTertiaryLight,
             accentElectric = accentColor,
             accentGlow = glowColor,
-            warning = LingDongTokens.SemanticWarning,
-            danger = LingDongTokens.SemanticDanger,
-            info = LingDongTokens.SemanticInfo
+            warning = LingDongTokens.SemanticWarningLight,
+            danger = LingDongTokens.SemanticDangerLight,
+            info = LingDongTokens.SemanticInfoLight,
+            success = LingDongTokens.SemanticSuccessLight
         )
     }
 }

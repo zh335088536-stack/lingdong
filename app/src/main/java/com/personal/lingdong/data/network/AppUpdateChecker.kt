@@ -3,6 +3,7 @@ package com.personal.lingdong.data.network
 import com.personal.lingdong.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -25,11 +26,29 @@ object AppUpdateChecker {
 
     private const val LATEST_RELEASE_API =
         "https://api.github.com/repos/zh335088536-stack/lingdong/releases/latest"
+    private const val FALLBACK_RELEASES_URL =
+        "https://github.com/zh335088536-stack/lingdong/releases"
+    private val ALLOWED_RELEASE_HOSTS = setOf(
+        "github.com",
+        "objects.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .build()
+
+    internal fun sanitizeReleaseUrl(raw: String?): String? {
+        val clean = raw?.trim()?.takeIf { it.isNotBlank() } ?: return null
+        val parsed = clean.toHttpUrlOrNull() ?: return null
+        if (!parsed.isHttps) return null
+        val host = parsed.host.lowercase()
+        val allowed = ALLOWED_RELEASE_HOSTS.any { it == host || host.endsWith(".$it") }
+        return if (allowed) parsed.toString() else null
+    }
 
     suspend fun checkLatestRelease(): Result<AppReleaseInfo> = withContext(Dispatchers.IO) {
         runCatching {
@@ -47,8 +66,7 @@ object AppUpdateChecker {
                 val tag = obj.optString("tag_name").trim()
                 val title = obj.optString("name").trim().ifBlank { tag }
                 val notes = obj.optString("body").trim()
-                val htmlUrl = obj.optString("html_url").trim()
-                    .ifBlank { "https://github.com/zh335088536-stack/lingdong/releases" }
+                val htmlUrl = sanitizeReleaseUrl(obj.optString("html_url")) ?: FALLBACK_RELEASES_URL
 
                 var apkUrl: String? = null
                 val assets = obj.optJSONArray("assets")
@@ -57,8 +75,8 @@ object AppUpdateChecker {
                         val asset = assets.optJSONObject(i) ?: continue
                         val name = asset.optString("name")
                         if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = asset.optString("browser_download_url").takeIf { it.isNotBlank() }
-                            break
+                            apkUrl = sanitizeReleaseUrl(asset.optString("browser_download_url"))
+                            if (apkUrl != null) break
                         }
                     }
                 }

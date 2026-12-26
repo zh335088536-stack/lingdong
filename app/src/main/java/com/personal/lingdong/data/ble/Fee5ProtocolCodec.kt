@@ -43,14 +43,14 @@ object Fee5PacketCodec {
     fun encryptHex(keyHex: String, plainHex: String): ByteArray {
         val key = Fee5HexCodec.decode(keyHex)
         val plain = Fee5HexCodec.decode(plainHex)
-        require(plain.size % 16 == 0) { "plaintext must be 16-byte aligned" }
+        require(plain.isNotEmpty() && plain.size % 16 == 0) { "plaintext must be non-empty and 16-byte aligned" }
         val cipher = Cipher.getInstance("AES/ECB/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
         return cipher.doFinal(plain)
     }
 
     fun decryptHex(keyHex: String, cipherBytes: ByteArray): String {
-        require(cipherBytes.size % 16 == 0) { "ciphertext must be 16-byte aligned" }
+        require(cipherBytes.isNotEmpty() && cipherBytes.size % 16 == 0) { "ciphertext must be non-empty and 16-byte aligned" }
         val key = Fee5HexCodec.decode(keyHex)
         val cipher = Cipher.getInstance("AES/ECB/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"))
@@ -60,9 +60,9 @@ object Fee5PacketCodec {
 
 object Fee5AuthCodec {
     fun hex8(decimal: String): String {
-        val value = decimal.trim().toIntOrNull()
+        val value = decimal.trim().toLongOrNull()
             ?: throw IllegalArgumentException("凭据不是有效十进制整数")
-        require(value >= 0) { "凭据不能为负数" }
+        require(value in 0L..0xFFFF_FFFFL) { "凭据超出无符号 32 位整数范围" }
         return String.format(Locale.ROOT, "%08X", value)
     }
 
@@ -89,7 +89,8 @@ object Fee5ProtocolKeys {
                 1701 -> BuildConfig.PROTOCOL_85_HJ
                 2103 -> BuildConfig.PROTOCOL_85_XL
                 2201 -> BuildConfig.PROTOCOL_85_YY
-                else -> BuildConfig.PROTOCOL_85_BB.ifBlank { BuildConfig.PROTOCOL_85_JW }
+                else -> BuildConfig.PROTOCOL_85_BB.trim().takeIf(::isValidKey)
+                    ?: BuildConfig.PROTOCOL_85_JW.trim()
             }
             BleProtocolType.QGJ -> ""
         }.trim()

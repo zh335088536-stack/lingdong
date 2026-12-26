@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Navigation
@@ -158,34 +160,53 @@ fun AmapVehicleLocationSheet(
                 color = colors.bgSurfaceElevated,
                 border = BorderStroke(1.dp, colors.borderSubtle)
             ) {
-                if (hasValid && lat != null && lng != null) {
+                if (hasValid) {
+                    val lifecycleOwner = LocalLifecycleOwner.current
                     val mapView = remember {
                         MapView(context).apply { onCreate(Bundle()) }
                     }
-                    DisposableEffect(mapView) {
-                        mapView.onResume()
+                    DisposableEffect(lifecycleOwner, mapView) {
+                        var destroyed = false
+                        val observer = LifecycleEventObserver { _, event ->
+                            if (destroyed) return@LifecycleEventObserver
+                            when (event) {
+                                Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                                Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                                else -> Unit
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
                         onDispose {
-                            mapView.onPause()
-                            mapView.onDestroy()
+                            destroyed = true
+                            lifecycleOwner.lifecycle.removeObserver(observer)
+                            runCatching {
+                                mapView.onPause()
+                                mapView.onDestroy()
+                            }
                         }
                     }
                     val (gcjLat, gcjLng) = com.personal.lingdong.data.CoordTransform.wgs84ToGcj02(lat, lng)
                     val target = LatLng(gcjLat, gcjLng)
+                    var lastRenderedKey by remember { mutableStateOf<String?>(null) }
+                    val renderKey = "${gcjLat}_${gcjLng}_${resolvedAddress.orEmpty()}"
                     AndroidView(
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(RoundedCornerShape(22.dp)),
                         factory = { mapView },
                         update = { view ->
-                            val aMap = view.map
-                            aMap.clear()
-                            aMap.addMarker(
-                                MarkerOptions()
-                                    .position(target)
-                                    .title(carName)
-                                    .snippet(resolvedAddress ?: "车辆当前位置")
-                            )
-                            aMap.moveCamera(CameraUpdateFactory.newLatLngZoom(target, 16.5f))
+                            if (lastRenderedKey != renderKey) {
+                                lastRenderedKey = renderKey
+                                val aMap = view.map
+                                aMap.clear()
+                                aMap.addMarker(
+                                    MarkerOptions()
+                                        .position(target)
+                                        .title(carName)
+                                        .snippet(resolvedAddress ?: "车辆当前位置")
+                                )
+                                aMap.moveCamera(CameraUpdateFactory.newLatLngZoom(target, 16.5f))
+                            }
                         }
                     )
                 } else {
@@ -216,17 +237,8 @@ fun AmapVehicleLocationSheet(
 
                     Button(
                         onClick = {
-                            if (lat != null && lng != null) {
-                                val geoUri = Uri.parse(
-                                    String.format(
-                                        Locale.US,
-                                        "geo:%.6f,%.6f?q=%.6f,%.6f(%s)",
-                                        lat, lng, lat, lng, Uri.encode(carName)
-                                    )
-                                )
-                                runCatching {
-                                    context.startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW, geoUri), "选择地图导航"))
-                                }
+                            if (hasValid) {
+                                launchExternalAmapNavigation(context, lat, lng, carName)
                             }
                         },
                         enabled = hasValid,
@@ -358,15 +370,29 @@ fun AmapTripTrackSheet(
                         !error.isNullOrBlank() -> Text(text = error, style = LingDongType.Body, color = colors.danger, modifier = Modifier.padding(16.dp))
                         gcjPoints.isEmpty() -> Text("暂无轨迹点", style = LingDongType.Body, color = colors.textTertiary)
                         else -> {
+                            val lifecycleOwner = LocalLifecycleOwner.current
                             val mapView = remember { MapView(context).apply { onCreate(Bundle()) } }
-                            var playbackMarker by remember { mutableStateOf<Marker?>(null) }
-                            var routeDrawn by remember { mutableStateOf(false) }
+                            var playbackMarker by remember(trip.deviceTravelId, gcjPoints) { mutableStateOf<Marker?>(null) }
+                            var routeDrawn by remember(trip.deviceTravelId, gcjPoints) { mutableStateOf(false) }
 
-                            DisposableEffect(mapView) {
-                                mapView.onResume()
+                            DisposableEffect(lifecycleOwner, mapView) {
+                                var destroyed = false
+                                val observer = LifecycleEventObserver { _, event ->
+                                    if (destroyed) return@LifecycleEventObserver
+                                    when (event) {
+                                        Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                                        Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                                        else -> Unit
+                                    }
+                                }
+                                lifecycleOwner.lifecycle.addObserver(observer)
                                 onDispose {
-                                    mapView.onPause()
-                                    mapView.onDestroy()
+                                    destroyed = true
+                                    lifecycleOwner.lifecycle.removeObserver(observer)
+                                    runCatching {
+                                        mapView.onPause()
+                                        mapView.onDestroy()
+                                    }
                                 }
                             }
 
@@ -524,7 +550,8 @@ fun AmapFenceSheet(
     var timeFr by remember { mutableStateOf(fence?.fenceTimeFr ?: "00:00") }
     var timeTo by remember { mutableStateOf(fence?.fenceTimeTo ?: "23:59") }
 
-    LaunchedEffect(fence, fallbackLat, fallbackLng) {
+    // 仅在 fence 对象变更时同步服务端配置，避免 45s 后台轮询 fallbackLat 变化冲掉用户正在编辑的内容
+    LaunchedEffect(fence) {
         if (fence != null) {
             val effLat = when {
                 isValidCoord(fence.lat, fence.lng) -> fence.lat
@@ -558,6 +585,7 @@ fun AmapFenceSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -597,12 +625,26 @@ fun AmapFenceSheet(
                 color = colors.bgSurfaceElevated,
                 border = BorderStroke(1.dp, colors.borderSubtle)
             ) {
+                val lifecycleOwner = LocalLifecycleOwner.current
                 val mapView = remember { MapView(context).apply { onCreate(Bundle()) } }
-                DisposableEffect(mapView) {
-                    mapView.onResume()
+                DisposableEffect(lifecycleOwner, mapView) {
+                    var destroyed = false
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (destroyed) return@LifecycleEventObserver
+                        when (event) {
+                            Lifecycle.Event.ON_RESUME -> runCatching { mapView.onResume() }
+                            Lifecycle.Event.ON_PAUSE -> runCatching { mapView.onPause() }
+                            else -> Unit
+                        }
+                    }
+                    lifecycleOwner.lifecycle.addObserver(observer)
                     onDispose {
-                        mapView.onPause()
-                        mapView.onDestroy()
+                        destroyed = true
+                        lifecycleOwner.lifecycle.removeObserver(observer)
+                        runCatching {
+                            mapView.onPause()
+                            mapView.onDestroy()
+                        }
                     }
                 }
                 val center = LatLng(centerLat, centerLng)
@@ -612,6 +654,8 @@ fun AmapFenceSheet(
                     radius <= 1000f -> 14.3f
                     else -> 13.4f
                 }
+                var lastFenceRenderKey by remember { mutableStateOf<String?>(null) }
+                val fenceRenderKey = "${centerLat}_${centerLng}_${radius.toInt()}"
                 AndroidView(
                     modifier = Modifier
                         .fillMaxSize()
@@ -635,23 +679,26 @@ fun AmapFenceSheet(
                         }
                     },
                     update = { view ->
-                        val aMap = view.map
-                        aMap.clear()
-                        aMap.addMarker(
-                            MarkerOptions()
-                                .position(center)
-                                .title("围栏中心")
-                                .draggable(true)
-                        )
-                        aMap.addCircle(
-                            CircleOptions()
-                                .center(center)
-                                .radius(radius.toDouble())
-                                .strokeColor(accentArgb)
-                                .strokeWidth(4f)
-                                .fillColor(fillArgb)
-                        )
-                        aMap.moveCamera(CameraUpdateFactory.newLatLngZoom(center, targetZoom))
+                        if (lastFenceRenderKey != fenceRenderKey) {
+                            lastFenceRenderKey = fenceRenderKey
+                            val aMap = view.map
+                            aMap.clear()
+                            aMap.addMarker(
+                                MarkerOptions()
+                                    .position(center)
+                                    .title("围栏中心")
+                                    .draggable(true)
+                            )
+                            aMap.addCircle(
+                                CircleOptions()
+                                    .center(center)
+                                    .radius(radius.toDouble())
+                                    .strokeColor(accentArgb)
+                                    .strokeWidth(4f)
+                                    .fillColor(fillArgb)
+                            )
+                            aMap.moveCamera(CameraUpdateFactory.newLatLngZoom(center, targetZoom))
+                        }
                     }
                 )
             }
@@ -779,25 +826,24 @@ fun AmapMiniPreviewCard(
         border = BorderStroke(1.dp, colors.borderSubtle)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            if (hasValid && lat != null && lng != null) {
+            if (hasValid) {
                 val textureMapView = remember {
                     TextureMapView(context).apply { onCreate(Bundle()) }
                 }
 
                 DisposableEffect(lifecycleOwner, textureMapView) {
+                    var destroyed = false
                     val observer = LifecycleEventObserver { _, event ->
+                        if (destroyed) return@LifecycleEventObserver
                         when (event) {
                             Lifecycle.Event.ON_RESUME -> runCatching { textureMapView.onResume() }
                             Lifecycle.Event.ON_PAUSE -> runCatching { textureMapView.onPause() }
-                            Lifecycle.Event.ON_DESTROY -> runCatching { textureMapView.onDestroy() }
                             else -> Unit
                         }
                     }
                     lifecycleOwner.lifecycle.addObserver(observer)
-                    if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-                        runCatching { textureMapView.onResume() }
-                    }
                     onDispose {
+                        destroyed = true
                         lifecycleOwner.lifecycle.removeObserver(observer)
                         runCatching {
                             textureMapView.onPause()
@@ -806,28 +852,33 @@ fun AmapMiniPreviewCard(
                     }
                 }
 
+                var lastMiniKey by remember { mutableStateOf<String?>(null) }
+                val miniKey = "${lat}_${lng}_${isDarkTheme}_${carName}"
                 AndroidView(
                     factory = { textureMapView },
                     modifier = Modifier.fillMaxSize(),
                     update = { mv ->
-                        val aMap = mv.map
-                        aMap.mapType = if (isDarkTheme) AMap.MAP_TYPE_NIGHT else AMap.MAP_TYPE_NORMAL
-                        aMap.uiSettings.apply {
-                            setAllGesturesEnabled(false)
-                            isZoomControlsEnabled = false
-                            isScaleControlsEnabled = false
-                            isCompassEnabled = false
-                            isMyLocationButtonEnabled = false
+                        if (lastMiniKey != miniKey) {
+                            lastMiniKey = miniKey
+                            val aMap = mv.map
+                            aMap.mapType = if (isDarkTheme) AMap.MAP_TYPE_NIGHT else AMap.MAP_TYPE_NORMAL
+                            aMap.uiSettings.apply {
+                                setAllGesturesEnabled(false)
+                                isZoomControlsEnabled = false
+                                isScaleControlsEnabled = false
+                                isCompassEnabled = false
+                                isMyLocationButtonEnabled = false
+                            }
+                            val (gcjLat, gcjLng) = com.personal.lingdong.data.CoordTransform.wgs84ToGcj02(lat, lng)
+                            val pos = LatLng(gcjLat, gcjLng)
+                            aMap.clear()
+                            aMap.addMarker(
+                                MarkerOptions()
+                                    .position(pos)
+                                    .title(carName)
+                            )
+                            aMap.moveCamera(CameraUpdateFactory.newLatLngZoom(pos, 15.5f))
                         }
-                        val (gcjLat, gcjLng) = com.personal.lingdong.data.CoordTransform.wgs84ToGcj02(lat, lng)
-                        val pos = LatLng(gcjLat, gcjLng)
-                        aMap.clear()
-                        aMap.addMarker(
-                            MarkerOptions()
-                                .position(pos)
-                                .title(carName)
-                        )
-                        aMap.moveCamera(CameraUpdateFactory.newLatLngZoom(pos, 15.5f))
                     }
                 )
 
