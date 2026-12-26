@@ -309,7 +309,9 @@ data class BatterySpecConfig(
     val fullChargeAnchorV: Double? = null,
     val autoInferredVoltage: Boolean = true,
     val chemistry: BatteryChemistry = BatteryChemistry.LEAD_ACID,
+    val cellSeriesCount: Int? = null,
     val fullChargeAnchorMileageKm: Double? = null,
+    val anchorSocPercent: Int = 100,
     val estimatedFullRangeKm: Double? = null,
     val preferCalibratedDisplay: Boolean = false
 ) {

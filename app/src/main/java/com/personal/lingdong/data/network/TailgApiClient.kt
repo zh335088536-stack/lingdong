@@ -477,20 +477,73 @@ class TailgApiClient(
             path = "app/car/firmVersion",
             jsonBody = body
         ) { data, _, _ ->
-            val obj = data as? JsonObject ?: return@postJson ApiResult.Error("未获取到固件版本")
-            val central = obj.strOrNull("centralVersion")
-                ?: obj.strOrNull("currentVersion")
-                ?: obj.strOrNull("version")
-                ?: "--"
-            ApiResult.Success(
-                FirmVersion(
-                    centralVersion = central,
-                    bleVersion = obj.strOrNull("bleVersion"),
-                    motorCtrlVersion = obj.strOrNull("motorCtrlVersion"),
-                    latestVersion = obj.strOrNull("latestVersion"),
-                    hasUpdate = obj.boolOrFalse("hasUpdate")
-                )
-            )
+            logResponseSchema("app/car/firmVersion", data)
+            when (data) {
+                is JsonObject -> {
+                    val central = data.strOrNull("centralVersion")
+                        ?: data.strOrNull("currentVersion")
+                        ?: data.strOrNull("version")
+                        ?: data.strOrNull("mcuVersion")
+                        ?: data.strOrNull("tboxVersion")
+                        ?: "--"
+                    val gpsBle = data.strOrNull("bleVersion")
+                        ?: data.strOrNull("gpsBleVersion")
+                        ?: data.strOrNull("gpsVersion")
+                        ?: data.strOrNull("btVersion")
+                        ?: data.strOrNull("bluetoothVersion")
+                    val smartBleOrEcu = data.strOrNull("centralBleVersion")
+                        ?: data.strOrNull("smartBleVersion")
+                        ?: data.strOrNull("controlBleVersion")
+                        ?: data.strOrNull("ecuBleVersion")
+                        ?: data.strOrNull("motorCtrlVersion")
+                        ?: data.strOrNull("ecuVersion")
+                    ApiResult.Success(
+                        FirmVersion(
+                            centralVersion = central,
+                            bleVersion = gpsBle,
+                            motorCtrlVersion = smartBleOrEcu,
+                            latestVersion = data.strOrNull("latestVersion") ?: data.strOrNull("newVersion"),
+                            hasUpdate = data.boolOrFalse("hasUpdate") || data.boolOrFalse("needUpdate")
+                        )
+                    )
+                }
+                is JsonArray -> {
+                    var central: String? = null
+                    var gpsBle: String? = null
+                    var smartBle: String? = null
+                    var latest: String? = null
+                    var hasUpd = false
+                    data.forEach { el ->
+                        val item = el as? JsonObject ?: return@forEach
+                        val label = (item.strOrNull("name") ?: item.strOrNull("title") ?: item.strOrNull("type") ?: "").lowercase(Locale.US)
+                        val ver = item.strOrNull("version") ?: item.strOrNull("currentVersion") ?: item.strOrNull("firmVersion")
+                        if (item.boolOrFalse("hasUpdate") || item.boolOrFalse("needUpdate")) hasUpd = true
+                        item.strOrNull("latestVersion")?.takeIf { it.isNotBlank() }?.let { latest = it }
+                        when {
+                            label.contains("gps") || label.contains("定位") -> if (gpsBle == null) gpsBle = ver
+                            label.contains("中控蓝牙") || label.contains("智能中控") || label.contains("ble") || label.contains("bt") -> {
+                                if (smartBle == null) smartBle = ver else if (gpsBle == null) gpsBle = ver
+                            }
+                            label.contains("4g") || label.contains("中控") || label.contains("tbox") -> if (central == null) central = ver
+                            else -> {
+                                if (central == null) central = ver
+                                else if (gpsBle == null) gpsBle = ver
+                                else if (smartBle == null) smartBle = ver
+                            }
+                        }
+                    }
+                    ApiResult.Success(
+                        FirmVersion(
+                            centralVersion = central ?: "--",
+                            bleVersion = gpsBle,
+                            motorCtrlVersion = smartBle,
+                            latestVersion = latest,
+                            hasUpdate = hasUpd
+                        )
+                    )
+                }
+                else -> ApiResult.Error("未获取到固件版本")
+            }
         }
     }
 

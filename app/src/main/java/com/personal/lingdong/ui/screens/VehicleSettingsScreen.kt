@@ -66,6 +66,7 @@ fun VehicleSettingsScreen(
     onBack: () -> Unit,
     onSaveBatterySpec: (BatterySpecConfig) -> Unit,
     onMarkFullChargeAnchor: () -> Unit,
+    onAlignDashboardSoc: (Int) -> Unit = {},
     onSaveManualMileage: (Double?) -> Unit,
     onClearCalibrationSamples: () -> Unit,
     onRefreshFence: () -> Unit,
@@ -114,6 +115,7 @@ fun VehicleSettingsScreen(
             voltageMileageSamples = state.voltageMileageSamples,
             onSaveSpec = onSaveBatterySpec,
             onMarkFullChargeAnchor = onMarkFullChargeAnchor,
+            onAlignDashboardSoc = onAlignDashboardSoc,
             onSaveManualMileage = onSaveManualMileage,
             onClearSamples = onClearCalibrationSamples,
             onDismiss = { showBatterySheet = false }

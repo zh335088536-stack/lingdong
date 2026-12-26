@@ -164,7 +164,9 @@ class SecureCredentialStore(context: Context) {
         val chemistry = com.personal.lingdong.data.model.BatteryChemistry.fromKey(
             prefs.getString(KEY_BAT_CHEMISTRY, null)
         )
+        val seriesCount = prefs.getInt(KEY_BAT_SERIES_COUNT, -1).takeIf { it in 4..40 }
         val anchorKm = prefs.getString(KEY_BAT_FULL_ANCHOR_KM, null)?.toDoubleOrNull()
+        val anchorSoc = prefs.getInt(KEY_BAT_ANCHOR_SOC, 100).coerceIn(1, 100)
         val fullRangeKm = prefs.getString(KEY_BAT_EST_FULL_RANGE, null)?.toDoubleOrNull()
         val preferCalibrated = prefs.getBoolean(KEY_BAT_PREFER_CALIBRATED, false)
         return BatterySpecConfig(
@@ -173,7 +175,9 @@ class SecureCredentialStore(context: Context) {
             fullChargeAnchorV = fullAnchor,
             autoInferredVoltage = !hasManualV,
             chemistry = chemistry,
+            cellSeriesCount = seriesCount,
             fullChargeAnchorMileageKm = anchorKm,
+            anchorSocPercent = anchorSoc,
             estimatedFullRangeKm = fullRangeKm,
             preferCalibratedDisplay = preferCalibrated
         )
@@ -187,8 +191,11 @@ class SecureCredentialStore(context: Context) {
             if (spec.fullChargeAnchorV == null) remove(KEY_BAT_FULL_ANCHOR)
             else putString(KEY_BAT_FULL_ANCHOR, spec.fullChargeAnchorV.toString())
             putString(KEY_BAT_CHEMISTRY, spec.chemistry.key)
+            if (spec.cellSeriesCount == null) remove(KEY_BAT_SERIES_COUNT)
+            else putInt(KEY_BAT_SERIES_COUNT, spec.cellSeriesCount.coerceIn(4, 40))
             if (spec.fullChargeAnchorMileageKm == null) remove(KEY_BAT_FULL_ANCHOR_KM)
             else putString(KEY_BAT_FULL_ANCHOR_KM, spec.fullChargeAnchorMileageKm.toString())
+            putInt(KEY_BAT_ANCHOR_SOC, spec.anchorSocPercent.coerceIn(1, 100))
             if (spec.estimatedFullRangeKm == null) remove(KEY_BAT_EST_FULL_RANGE)
             else putString(KEY_BAT_EST_FULL_RANGE, spec.estimatedFullRangeKm.toString())
             putBoolean(KEY_BAT_PREFER_CALIBRATED, spec.preferCalibratedDisplay)
@@ -941,7 +948,9 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_BAT_CAPACITY_AH = "battery_capacity_ah"
         private const val KEY_BAT_FULL_ANCHOR = "battery_full_anchor_v"
         private const val KEY_BAT_CHEMISTRY = "battery_chemistry"
+        private const val KEY_BAT_SERIES_COUNT = "battery_series_count"
         private const val KEY_BAT_FULL_ANCHOR_KM = "battery_full_anchor_km"
+        private const val KEY_BAT_ANCHOR_SOC = "battery_anchor_soc"
         private const val KEY_BAT_EST_FULL_RANGE = "battery_est_full_range_km"
         private const val KEY_BAT_PREFER_CALIBRATED = "battery_prefer_calibrated"
         private const val KEY_BLE_ENABLED = "ble_enabled"

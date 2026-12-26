@@ -1079,7 +1079,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val currentSpec = _dashboardState.value.batterySpec
         val updatedSpec = currentSpec.copy(
             fullChargeAnchorV = currentV ?: currentSpec.fullChargeAnchorV,
-            fullChargeAnchorMileageKm = currentKm ?: currentSpec.fullChargeAnchorMileageKm
+            fullChargeAnchorMileageKm = currentKm ?: currentSpec.fullChargeAnchorMileageKm,
+            anchorSocPercent = 100
         )
         store.saveBatterySpec(updatedSpec)
         val recalculated = com.personal.lingdong.data.BatteryCalibrationEngine.evaluate(
@@ -1097,6 +1098,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val vText = currentV?.let { String.format(Locale.CHINA, "%.1fV", it) } ?: "--V"
         val kmText = currentKm?.let { String.format(Locale.CHINA, "%.1f km", it) } ?: "-- km"
         showToast("已记为满电 100%：$vText · $kmText")
+    }
+
+    fun alignBatteryToDashboardSoc(socPercent: Int) {
+        val safeSoc = socPercent.coerceIn(1, 100)
+        val status = _dashboardState.value.carStatus
+        val currentV = status?.voltage?.takeIf { it > 10.0 }
+        val currentKm = _dashboardState.value.displayTotalMileageKm
+        val currentSpec = _dashboardState.value.batterySpec
+        val updatedSpec = currentSpec.copy(
+            fullChargeAnchorMileageKm = currentKm ?: currentSpec.fullChargeAnchorMileageKm,
+            anchorSocPercent = safeSoc,
+            fullChargeAnchorV = if (safeSoc == 100 && currentV != null) currentV else currentSpec.fullChargeAnchorV
+        )
+        store.saveBatterySpec(updatedSpec)
+        val recalculated = com.personal.lingdong.data.BatteryCalibrationEngine.evaluate(
+            voltage = currentV,
+            officialSoc = safeSoc,
+            isAccOn = status?.acc == true,
+            isCharging = status?.charging == true,
+            currentTotalMileageKm = currentKm,
+            spec = updatedSpec,
+            samples = store.loadVoltageSocSamples(),
+            lastCalibratedSoc = safeSoc
+        )
+        _dashboardState.update { it.copy(batterySpec = updatedSpec, calibrationSummary = recalculated) }
+        _profileState.update { it.copy(batterySpec = updatedSpec, calibrationSummary = recalculated) }
+        val kmText = currentKm?.let { String.format(Locale.CHINA, "%.1f km", it) } ?: "当前里程"
+        showToast("已按仪表 ${safeSoc}% 对齐（基准 $kmText）")
     }
 
     fun saveManualTotalMileage(mileageKm: Double?) {

@@ -242,9 +242,9 @@ fun EcuOtaSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text("固件与云端 OTA 状态", style = LingDongType.CardTitle, color = colors.textPrimary)
-                    InfoPairRow("中控固件", firmVersion?.centralVersion ?: "该车型未上报")
-                    InfoPairRow("蓝牙固件", firmVersion?.bleVersion ?: "该车型未上报")
-                    InfoPairRow("电机控固件", firmVersion?.motorCtrlVersion ?: "该车型未上报")
+                    InfoPairRow("4G 中控固件", firmVersion?.centralVersion ?: "该车型未上报")
+                    InfoPairRow("GPS 蓝牙固件", firmVersion?.bleVersion ?: "该车型未上报")
+                    InfoPairRow("智能中控蓝牙 / 电控", firmVersion?.motorCtrlVersion ?: "该车型未上报")
                     InfoPairRow(
                         "云端 OTA 状态",
                         when {

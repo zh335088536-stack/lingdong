@@ -247,6 +247,8 @@ fun DashboardScreen(
         GarageCarSwitcherSheet(
             cars = state.cars,
             activeCarId = state.activeCar?.carId ?: status?.carId,
+            activeOfficialPhotoUrl = state.officialCarPhotoUrl,
+            isDarkTheme = isDarkTheme,
             customAliases = state.customCarAliases,
             fallbackTitle = cleanTitle,
             isRefreshing = state.isRefreshing,
@@ -1396,6 +1398,8 @@ private fun BreathingOnlinePill(online: Boolean) {
 private fun GarageCarSwitcherSheet(
     cars: List<UserCar>,
     activeCarId: String?,
+    activeOfficialPhotoUrl: String? = null,
+    isDarkTheme: Boolean = false,
     customAliases: Map<String, String>,
     fallbackTitle: String,
     isRefreshing: Boolean,
@@ -1571,17 +1575,22 @@ private fun GarageCarSwitcherSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                // 车辆缩略图
+                                // 车辆缩略图（与首页 Hero 保持同一图片源与背景风格：浅色纯白无缝融合、深色柔亮圆角槽）
+                                val resolvedPhoto = if (isCurrent && !activeOfficialPhotoUrl.isNullOrBlank()) {
+                                    activeOfficialPhotoUrl
+                                } else {
+                                    car.carPhoto
+                                }
                                 Surface(
-                                    modifier = Modifier.size(width = 64.dp, height = 48.dp),
+                                    modifier = Modifier.size(width = 70.dp, height = 52.dp),
                                     shape = RoundedCornerShape(14.dp),
-                                    color = colors.bgSurface,
-                                    border = BorderStroke(1.dp, colors.borderSubtle)
+                                    color = if (isDarkTheme) Color(0xFFF6F7F9) else Color.White,
+                                    border = if (isDarkTheme) BorderStroke(1.dp, colors.borderSubtle) else null
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        if (!car.carPhoto.isNullOrBlank()) {
+                                        if (!resolvedPhoto.isNullOrBlank()) {
                                             SubcomposeAsyncImage(
-                                                model = car.carPhoto,
+                                                model = resolvedPhoto,
                                                 contentDescription = car.displayName,
                                                 contentScale = ContentScale.Fit,
                                                 modifier = Modifier

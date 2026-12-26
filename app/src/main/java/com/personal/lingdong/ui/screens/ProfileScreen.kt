@@ -114,6 +114,7 @@ fun ProfileScreen(
     onSelectAccentPreset: (AccentPreset) -> Unit,
     onSaveBatterySpec: (BatterySpecConfig) -> Unit,
     onMarkFullChargeAnchor: () -> Unit = {},
+    onAlignDashboardSoc: (Int) -> Unit = {},
     onSaveManualMileage: (Double?) -> Unit,
     onClearCalibrationSamples: () -> Unit,
     onSaveRegeoConfig: (RegeoProvider, String) -> Unit,
@@ -238,6 +239,7 @@ fun ProfileScreen(
             voltageMileageSamples = state.voltageMileageSamples,
             onSaveSpec = onSaveBatterySpec,
             onMarkFullChargeAnchor = onMarkFullChargeAnchor,
+            onAlignDashboardSoc = onAlignDashboardSoc,
             onSaveManualMileage = onSaveManualMileage,
             onClearSamples = onClearCalibrationSamples,
             onDismiss = { showBatterySheet = false }
@@ -938,6 +940,7 @@ internal fun BatteryConfigSheet(
     voltageMileageSamples: List<com.personal.lingdong.data.model.VoltageMileageSample>,
     onSaveSpec: (BatterySpecConfig) -> Unit,
     onMarkFullChargeAnchor: () -> Unit,
+    onAlignDashboardSoc: (Int) -> Unit = {},
     onSaveManualMileage: (Double?) -> Unit,
     onClearSamples: () -> Unit,
     onDismiss: () -> Unit
@@ -952,6 +955,8 @@ internal fun BatteryConfigSheet(
     var nominalV by remember { mutableIntStateOf(spec.nominalVoltage) }
     var autoInferV by remember { mutableStateOf(spec.autoInferredVoltage) }
     var chemistry by remember { mutableStateOf(spec.chemistry) }
+    var cellSeries by remember { mutableStateOf(spec.cellSeriesCount) }
+    var dashboardSocInput by remember { mutableStateOf("") }
     var preferCalibrated by remember { mutableStateOf(spec.preferCalibratedDisplay) }
     var capacityInput by remember { mutableStateOf(spec.capacityAh.toString()) }
     var fullAnchorInput by remember {
@@ -1046,10 +1051,46 @@ internal fun BatteryConfigSheet(
                         val anchorVText = spec.fullChargeAnchorV?.let { String.format(Locale.CHINA, "%.1fV", it) } ?: "--"
                         val anchorKmText = spec.fullChargeAnchorMileageKm?.let { String.format(Locale.CHINA, "%.1f km", it) } ?: "--"
                         Text(
-                            text = "已记录满电锚点：$anchorVText · 起始总里程 $anchorKmText",
+                            text = "已记录锚点（${spec.anchorSocPercent}%）：$anchorVText · 基准里程 $anchorKmText",
                             style = LingDongType.CaptionTabular,
                             color = colors.textTertiary
                         )
+                    }
+
+                    // 通用：按仪表真实电量一键对齐（磷酸铁锂/三元锂/铅酸均适用）
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = dashboardSocInput,
+                            onValueChange = { dashboardSocInput = it.filter { c -> c.isDigit() }.take(3) },
+                            modifier = Modifier.weight(1f),
+                            label = { Text("输入仪表真实电量 %（如 88）", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = colors.accentElectric,
+                                unfocusedBorderColor = colors.borderSubtle,
+                                focusedTextColor = colors.textPrimary,
+                                unfocusedTextColor = colors.textPrimary
+                            )
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val parsed = dashboardSocInput.toIntOrNull()
+                                if (parsed != null && parsed in 1..100) {
+                                    onAlignDashboardSoc(parsed)
+                                    dashboardSocInput = ""
+                                }
+                            },
+                            enabled = (dashboardSocInput.toIntOrNull() ?: 0) in 1..100,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.6f))
+                        ) {
+                            Text("对齐仪表", style = LingDongType.Caption, color = colors.accentElectric)
+                        }
                     }
                     HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
                     Row(
@@ -1091,9 +1132,42 @@ internal fun BatteryConfigSheet(
                                 CompactOptionPill(
                                     label = chem.label,
                                     selected = chemistry == chem,
-                                    onClick = { chemistry = chem },
+                                    onClick = {
+                                        chemistry = chem
+                                        cellSeries = com.personal.lingdong.data.BatteryCalibrationEngine.defaultSeriesFor(chem, nominalV)
+                                    },
                                     modifier = Modifier.weight(1f)
                                 )
+                            }
+                        }
+
+                        // 锂电池串数选择（区分 15S/16S 磷酸铁锂 与 13S/14S 三元锂）
+                        val seriesOpts = com.personal.lingdong.data.BatteryCalibrationEngine.seriesOptionsFor(chemistry, nominalV)
+                        if (seriesOpts.isNotEmpty()) {
+                            val activeSeries = cellSeries?.takeIf { s -> seriesOpts.any { it.first == s } }
+                                ?: com.personal.lingdong.data.BatteryCalibrationEngine.defaultSeriesFor(chemistry, nominalV)
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = if (chemistry == com.personal.lingdong.data.model.BatteryChemistry.LFP_LITHIUM) {
+                                    "磷酸铁锂串数（满充 ~54.5V 选 15串，~58.4V 选 16串）"
+                                } else {
+                                    "三元锂串数（按满充电压选择）"
+                                },
+                                style = LingDongType.Caption,
+                                color = colors.textSecondary
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                seriesOpts.forEach { (sCount, sLabel) ->
+                                    CompactOptionPill(
+                                        label = sLabel,
+                                        selected = activeSeries == sCount,
+                                        onClick = { cellSeries = sCount },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
                             }
                         }
                     }
@@ -1219,6 +1293,7 @@ internal fun BatteryConfigSheet(
                                     fullChargeAnchorV = anchor,
                                     autoInferredVoltage = autoInferV,
                                     chemistry = chemistry,
+                                    cellSeriesCount = cellSeries,
                                     estimatedFullRangeKm = fullRange,
                                     preferCalibratedDisplay = preferCalibrated
                                 )
