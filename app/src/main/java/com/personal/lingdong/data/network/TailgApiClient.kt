@@ -891,6 +891,24 @@ class TailgApiClient(
         )
     }
 
+    private suspend fun executeCancellable(call: okhttp3.Call): okhttp3.Response =
+        kotlinx.coroutines.suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { call.cancel() } }
+            call.enqueue(object : okhttp3.Callback {
+                override fun onFailure(call: okhttp3.Call, e: java.io.IOException) {
+                    if (cont.isActive) cont.resumeWith(Result.failure(e))
+                }
+
+                override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                    if (cont.isActive) {
+                        cont.resumeWith(Result.success(response))
+                    } else {
+                        runCatching { response.close() }
+                    }
+                }
+            })
+        }
+
     private suspend fun <T> postRaw(
         path: String,
         requestBody: RequestBody,
@@ -914,7 +932,7 @@ class TailgApiClient(
             .build()
 
         try {
-            client.newCall(request).execute().use { response ->
+            executeCancellable(client.newCall(request)).use { response ->
                 val elapsed = System.currentTimeMillis() - startMs
                 val httpCode = response.code
                 val rawBody = response.body?.string().orEmpty()
@@ -986,7 +1004,7 @@ class TailgApiClient(
             .build()
 
         try {
-            client.newCall(request).execute().use { response ->
+            executeCancellable(client.newCall(request)).use { response ->
                 val elapsed = System.currentTimeMillis() - startMs
                 val httpCode = response.code
                 val rawBody = response.body?.string().orEmpty()

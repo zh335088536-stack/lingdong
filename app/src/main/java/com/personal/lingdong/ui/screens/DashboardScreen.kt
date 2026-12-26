@@ -439,7 +439,7 @@ fun DashboardScreen(
                                 Text(
                                     text = combinedStatusLabel,
                                     style = LingDongType.Caption,
-                                    color = if (isAccOn) Color(0xFF22C55E) else colors.textSecondary,
+                                    color = if (isAccOn) colors.success else colors.textSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )

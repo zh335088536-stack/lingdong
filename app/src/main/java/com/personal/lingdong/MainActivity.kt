@@ -1,6 +1,5 @@
 package com.personal.lingdong
 
-import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -50,7 +49,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.personal.lingdong.data.ShortcutHelper
 import com.personal.lingdong.data.model.ThemeMode
 import com.personal.lingdong.ui.MainViewModel
 import com.personal.lingdong.ui.screens.DashboardScreen

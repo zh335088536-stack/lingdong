@@ -21,6 +21,9 @@ object TelemetryAnalyticsEngine {
             .withZone(ZoneId.systemDefault())
     private const val STALE_HEURISTIC_CHARGE_MS = 30L * 60L * 1000L
 
+    @Volatile
+    private var lastHeuristicChargeActivityMs: Long = 0L
+
     fun processStatusSnapshot(
         store: SecureCredentialStore,
         status: CarStatus
@@ -50,13 +53,20 @@ object TelemetryAnalyticsEngine {
             )
 
         if (detectedChargingStart) {
+            lastHeuristicChargeActivityMs = nowMs
             store.activeChargeStartMs = nowMs
             store.activeChargeStartText = nowText
             store.activeChargeStartSoc = curSoc ?: prevSoc
             store.activeChargeStartVoltage = curVoltage ?: prevVoltage
         } else if (activeStartMs != null) {
-            val staleHeuristicEnd = !status.charging && !voltageJumpUp && !socRiseWhileParked &&
-                (nowMs - activeStartMs) >= STALE_HEURISTIC_CHARGE_MS
+            val startVoltageRef = store.activeChargeStartVoltage
+            val stillElevatedVoltage = curVoltage != null && startVoltageRef != null && curVoltage >= startVoltageRef + 0.5
+            if (status.charging || voltageJumpUp || socRiseWhileParked || stillElevatedVoltage) {
+                lastHeuristicChargeActivityMs = nowMs
+            }
+            val lastAct = lastHeuristicChargeActivityMs.takeIf { it > 0L } ?: activeStartMs
+            val staleHeuristicEnd = !status.charging && !voltageJumpUp && !socRiseWhileParked && !stillElevatedVoltage &&
+                (nowMs - lastAct) >= STALE_HEURISTIC_CHARGE_MS
             val detectedChargingEnd = (!status.charging && (prevCharging || voltageDropDown || isRiding || staleHeuristicEnd))
             if (detectedChargingEnd) {
                 val startText = store.activeChargeStartText ?: nowText

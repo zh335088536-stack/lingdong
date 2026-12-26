@@ -100,11 +100,12 @@ fun LoginScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            // 上半区：纯净黑曜石留白 + 极简双弧能量环徽标
+            Spacer(modifier = Modifier.weight(1f))
+            // 上半区：纯净黑曜石留白 + 极简双弧能量环徽标（不直接设 weight 避免弹出键盘时在 verticalScroll 内被压缩裁剪）
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f),
+                    .padding(vertical = 24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
@@ -124,6 +125,7 @@ fun LoginScreen(
                     color = colors.textSecondary
                 )
             }
+            Spacer(modifier = Modifier.weight(1f))
 
             // 下半区：浮动圆角卡片（严格仅 4 个核心交互元素）
             Surface(

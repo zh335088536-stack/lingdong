@@ -57,8 +57,9 @@ class SecureCredentialStore(context: Context) {
 
         return try {
             buildVault()
-        } catch (firstErr: Throwable) {
-            // Keystore / Tink 密钥集损坏时绝不降级明文，清理损坏密文库与主密钥后重建加密库
+        } catch (firstErr: Exception) {
+            if (!isVaultCorruptionError(firstErr)) throw firstErr
+            // 仅在 Keystore / Tink 密钥集或密文确实损坏时才清理重建（绝不因瞬态异常误删有效数据，也绝不降级明文）
             runCatching {
                 appContext.deleteSharedPreferences(PREFS_FILE_NAME)
                 val prefsFile = File(appContext.dataDir, "shared_prefs/$PREFS_FILE_NAME.xml")
@@ -70,6 +71,23 @@ class SecureCredentialStore(context: Context) {
             }
             buildVault()
         }
+    }
+
+    private fun isVaultCorruptionError(t: Throwable): Boolean {
+        var cur: Throwable? = t
+        while (cur != null) {
+            val name = cur.javaClass.name
+            if (name.endsWith("AEADBadTagException") ||
+                name.endsWith("BadPaddingException") ||
+                name.endsWith("InvalidKeyException") ||
+                name.endsWith("KeyPermanentlyInvalidatedException") ||
+                name.endsWith("InvalidProtocolBufferException")
+            ) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
     }
 
     /**
@@ -358,11 +376,13 @@ class SecureCredentialStore(context: Context) {
     ) {
         val cid = targetCarId?.trim()?.takeIf { it.isNotBlank() } ?: return
         prefs.edit().putString("${KEY_CONTROL_CHANNEL_MODE_PREFIX}$cid", mode.key).apply()
-        val list = loadCachedVehicles().toMutableList()
-        val idx = list.indexOfFirst { it.carId == cid }
-        if (idx >= 0) {
-            list[idx] = list[idx].copy(controlChannelModeKey = mode.key)
-            prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
+        synchronized(listMutationLock) {
+            val list = loadCachedVehicles().toMutableList()
+            val idx = list.indexOfFirst { it.carId == cid }
+            if (idx >= 0) {
+                list[idx] = list[idx].copy(controlChannelModeKey = mode.key)
+                prefs.edit().putString(KEY_CACHED_VEHICLES, json.encodeToString(list)).apply()
+            }
         }
     }
 
@@ -981,7 +1001,12 @@ class SecureCredentialStore(context: Context) {
     }
 
     fun clearAll() {
-        prefs.edit().clear().apply()
+        // 保留设备级快捷方式执行令牌，避免用户退出重登录后桌面已有快捷方式永久失效
+        val preservedToken = prefs.getString(KEY_SHORTCUT_EXEC_TOKEN, null)?.takeIf { it.length >= 32 }
+        prefs.edit().apply {
+            clear()
+            if (preservedToken != null) putString(KEY_SHORTCUT_EXEC_TOKEN, preservedToken)
+        }.apply()
     }
 
     private fun putOrRemove(key: String, value: String?) {

@@ -422,7 +422,7 @@ fun TripsScreen(
                         itemsIndexed(
                             items = dayTrips,
                             key = { index, trip ->
-                                trip.deviceTravelId.takeIf { it.isNotBlank() }
+                                trip.deviceTravelId.takeIf { it.isNotBlank() }?.let { "${it}_$index" }
                                     ?: "${date}_${trip.startTime}_${trip.endTime}_$index"
                             }
                         ) { _, trip ->

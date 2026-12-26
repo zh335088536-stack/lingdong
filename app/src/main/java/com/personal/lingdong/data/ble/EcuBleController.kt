@@ -308,9 +308,11 @@ object EcuBleController {
 
             return block(gatt, fcc1, fbb1, ::readRaw, ::writeRaw)
         } finally {
-            runCatching { gatt.disconnect() }
-            delay(80L)
-            runCatching { gatt.close() }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                runCatching { gatt.disconnect() }
+                delay(80L)
+                runCatching { gatt.close() }
+            }
         }
     }
 }

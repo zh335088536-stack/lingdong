@@ -187,7 +187,7 @@ fun LingDongTheme(
             onPrimary = Color.White,
             primaryContainer = customColors.accentGlow,
             onPrimaryContainer = customColors.accentElectric,
-            secondary = LingDongTokens.SemanticInfo,
+            secondary = customColors.info,
             onSecondary = Color.White,
             secondaryContainer = customColors.accentGlow,
             onSecondaryContainer = customColors.accentElectric,
@@ -198,7 +198,7 @@ fun LingDongTheme(
             surfaceVariant = LingDongTokens.BgSurfaceElevatedLight,
             onSurfaceVariant = LingDongTokens.TextSecondaryLight,
             outline = LingDongTokens.BorderSubtleLight,
-            error = LingDongTokens.SemanticDanger,
+            error = customColors.danger,
             onError = Color.White
         )
     }

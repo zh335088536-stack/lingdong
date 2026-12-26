@@ -233,11 +233,18 @@ class TailgMqttManager(
 
             mqttClient.setCallback(object : MqttCallbackExtended {
                 override fun connectComplete(reconnect: Boolean, serverURI: String?) {
-                    if (connectionGeneration.get() != gen) {
+                    val stale = synchronized(connectLock) {
+                        if (connectionGeneration.get() != gen) {
+                            true
+                        } else {
+                            isConnecting = false
+                            false
+                        }
+                    }
+                    if (stale) {
                         closeClientAsync(mqttClient)
                         return
                     }
-                    isConnecting = false
                     DiagnosticLogger.log(DiagCategory.MQTT, "connectComplete gen=$gen reconnect=$reconnect uri=$brokerUri")
                     _state.update {
                         it.copy(
@@ -322,11 +329,18 @@ class TailgMqttManager(
 
             mqttClient.connect(options, null, object : IMqttActionListener {
                 override fun onSuccess(asyncActionToken: IMqttToken?) {
-                    if (connectionGeneration.get() != gen) {
+                    val stale = synchronized(connectLock) {
+                        if (connectionGeneration.get() != gen) {
+                            true
+                        } else {
+                            isConnecting = false
+                            false
+                        }
+                    }
+                    if (stale) {
                         closeClientAsync(mqttClient)
                         return
                     }
-                    isConnecting = false
                     DiagnosticLogger.log(DiagCategory.MQTT, "TLS connected successfully gen=$gen to $brokerUri")
                     _state.update { it.copy(state = MqttConnectionState.CONNECTED, statusNote = "已连接") }
                     // subscribeTopics + sendStatusProbe 由 MqttCallbackExtended.connectComplete 统一触发，避免首次连接发两次探测
@@ -594,11 +608,15 @@ class TailgMqttManager(
         }
     }
 
+    private val closeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lingdong-mqtt-close").apply { isDaemon = true }
+    }
+
     private fun closeClientAsync(target: MqttAsyncClient?) {
         if (target == null) return
-        Thread({
+        closeExecutor.execute {
             closeClientSafely(target)
-        }, "lingdong-mqtt-close").start()
+        }
     }
 
     private fun closeClientSafely(target: MqttAsyncClient?) {

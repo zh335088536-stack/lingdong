@@ -67,6 +67,13 @@ class ShortcutExecActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 设为 1x1 不可触摸/不可获焦窗口，确保静默执行期间绝不拦截桌面点击或返回键
+        window?.addFlags(
+            android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        )
+        window?.setLayout(1, 1)
+        disableTransitions()
 
         val app = application as? LingDongApp
         val actionOk = intent?.action == ShortcutHelper.ACTION_EXEC_SHORTCUT
@@ -77,6 +84,9 @@ class ShortcutExecActivity : Activity() {
                 DiagCategory.ERROR,
                 "ShortcutExecActivity rejected unauthorized intent (actionOk=$actionOk tokenOk=$tokenOk)"
             )
+            if (actionOk && !tokenOk) {
+                showToast(this, "快捷方式已升级失效，请在铃动中重新添加到桌面")
+            }
             finish()
             disableTransitions()
             return

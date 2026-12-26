@@ -53,9 +53,10 @@ object DiagnosticLogger {
         pattern = """(?i)("?passwordInfo"?\s*[:=]\s*)(\{[^{}]*\}|\[[^\[\]]*\])"""
     )
     private val sensitiveKeyValueRegex = Regex(
-        pattern = """(?i)("?(?:authorization|token|phone|smsCode|imei|imeiGps|vin|frame|iccId|iccid|mqUsername|mqPassword|btPin|password|passwordInfo|linkCode|captchaPassToken|ticket|randstr|regeoKey|apiKey|key|uid|userId|macCode)"?\s*[:=]\s*)("[^"]*"|[^\s,}&]+)""",
+        pattern = """(?i)(?<![A-Za-z0-9_])("?(?:authorization|token|phone|smsCode|imei|imeiGps|vin|frame|iccId|iccid|mqUsername|mqPassword|btPin|password|passwordInfo|linkCode|captchaPassToken|ticket|randstr|regeoKey|apiKey|key|uid|userId|macCode)"?\s*[:=]\s*)("[^"]*"|[^\s,}&]+)""",
         option = RegexOption.IGNORE_CASE
     )
+    private val schemaTypeLiteralRegex = Regex("""^(?:Str|Obj|Num|Bool|Null|Arr\(\d+\)|true|false)$""")
     private val mqttImeiTopicRegex = Regex("""(S_APP/[A-Za-z0-9_]+/)\d{10,20}""")
     private val bareImeiRegex = Regex("""(?<!\d)\d{15}(?!\d)""")
     private val mobilePhoneRegex = Regex("""(?<!\d)1[3-9]\d{9}(?!\d)""")
@@ -118,7 +119,10 @@ object DiagnosticLogger {
         var out = input
         out = authBearerRegex.replace(out) { m -> "${m.groupValues[1]} <redacted>" }
         out = passwordInfoObjRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
-        out = sensitiveKeyValueRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
+        out = sensitiveKeyValueRegex.replace(out) { m ->
+            val v = m.groupValues[2].trim('"')
+            if (schemaTypeLiteralRegex.matches(v)) m.value else "${m.groupValues[1]}<redacted>"
+        }
         out = mqttImeiTopicRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
         out = latLngFieldRegex.replace(out) { m -> "${m.groupValues[1]}<redacted>" }
         out = coordPairRegex.replace(out, "<redacted>")

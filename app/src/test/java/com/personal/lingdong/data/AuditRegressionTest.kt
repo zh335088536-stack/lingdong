@@ -29,6 +29,13 @@ class AuditRegressionTest {
         assertFalse("API key leaked: $out", out.contains("AMAP_SECRET_KEY"))
         assertFalse("MQTT IMEI leaked: $out", out.contains("861234567890123"))
         assertFalse("Bare IMEI leaked: $out", out.contains("869876543210987"))
+
+        // 确认词边界与 schema 诊断字段不被误脱敏
+        val diagLine = "Connecting useImeiGps=true imeiEqualsImeiGps=false schema -> {imei:Str,passwordInfo:Obj,linkCode:Str}"
+        val outDiag = DiagnosticLogger.redact(diagLine)
+        assertTrue("useImeiGps should be preserved: $outDiag", outDiag.contains("useImeiGps=true"))
+        assertTrue("imeiEqualsImeiGps should be preserved: $outDiag", outDiag.contains("imeiEqualsImeiGps=false"))
+        assertTrue("schema Str should be preserved: $outDiag", outDiag.contains("imei:Str"))
     }
 
     @Test

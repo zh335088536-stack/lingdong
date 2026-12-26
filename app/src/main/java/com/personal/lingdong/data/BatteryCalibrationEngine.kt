@@ -174,7 +174,13 @@ object BatteryCalibrationEngine {
             null
         }
         val mileageBasedSoc: Double? = rawMileageBasedSoc?.takeUnless { mSoc ->
-            !isAccOn && !isCharging && (ocvSoc - mSoc) >= 25.0
+            if (isAccOn || isCharging) return@takeUnless false
+            if (spec.chemistry == BatteryChemistry.LFP_LITHIUM) {
+                // 磷酸铁锂中段平台电压极平，仅在接近满电高拐点(>=85%)且偏差>=25%或总偏差>=35%时才自动失效旧锚点
+                (ocvSoc >= 85.0 && (ocvSoc - mSoc) >= 25.0) || (ocvSoc - mSoc) >= 35.0
+            } else {
+                (ocvSoc - mSoc) >= 25.0
+            }
         }
 
         val seriesTag = if (spec.chemistry == BatteryChemistry.LEAD_ACID) {

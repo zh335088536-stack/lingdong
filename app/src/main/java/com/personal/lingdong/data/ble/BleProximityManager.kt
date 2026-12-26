@@ -136,6 +136,8 @@ class BleProximityManager(context: Context) {
             }
 
             override fun onScanFailed(errorCode: Int) {
+                mainHandler.removeCallbacks(autoStopScanRunnable)
+                activeCallback = null
                 DiagnosticLogger.log(
                     DiagCategory.BLE,
                     "BLE onScanFailed errorCode=$errorCode discoveredTotal=${seenAllAddresses.size} targetMacHit=$targetMacHit"

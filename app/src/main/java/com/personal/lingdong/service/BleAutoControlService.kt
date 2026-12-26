@@ -211,6 +211,7 @@ class BleAutoControlService : Service() {
                     if (state == BluetoothAdapter.STATE_ON) {
                         DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE bluetooth adapter ON -> restarting monitor")
                         val settings = (application as LingDongApp).credentialStore.loadBleSettings()
+                        cachedBleSettings = settings
                         if (settings.requiresBackgroundGuard && hasRequiredPermissions()) {
                             startProximityMonitor(settings, forceRestart = true)
                         }
@@ -312,12 +313,17 @@ class BleAutoControlService : Service() {
             return
         }
 
-        // 若正在监控同一辆车的 MAC 且非强制重启，仅热更新配置与通知，不清空当前的靠近/离开会话状态
-        if (!forceRestart && scanCallback != null && activeMonitoredMac.equals(pairedMac, ignoreCase = true)) {
+        // 若正在监控同一辆车的 MAC（扫描中或 GATT 已连/看门狗存活）且非强制重启，仅热更新配置与通知，绝不强断当前 GATT 会话
+        val alreadyMonitoringSameMac = activeMonitoredMac.equals(pairedMac, ignoreCase = true) &&
+            (scanCallback != null || isGattConnected || activeGatt != null || watchdogJob?.isActive == true)
+        if (!forceRestart && alreadyMonitoringSameMac) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIF_ID_GUARD, buildGuardNotification(settings))
             if (activeGatt == null) {
                 connectBackgroundGatt(pairedMac)
+            }
+            if (!isGattConnected && scanCallback == null) {
+                startFilteredScan(pairedMac, ScanSettings.SCAN_MODE_LOW_POWER, "LOW_POWER")
             }
             DiagnosticLogger.log(
                 DiagCategory.BLE,
@@ -371,8 +377,8 @@ class BleAutoControlService : Service() {
                 }
                 if (isGattConnected) {
                     rssiTickCounter++
-                    // 靠近阶段每 5 秒读一次 RSSI，非靠近空闲期每 15 秒读一次，显著降低功耗
-                    if (isNearSessionActive || rssiTickCounter % 3 == 0) {
+                    // 靠近阶段或已有命中计数时每 5 秒读一次 RSSI，非靠近空闲期每 15 秒读一次
+                    if (isNearSessionActive || consecutiveHits > 0 || rssiTickCounter % 3 == 0) {
                         runCatching { activeGatt?.readRemoteRssi() }
                     }
                 }
@@ -471,7 +477,7 @@ class BleAutoControlService : Service() {
         if (!hasRequiredPermissions()) return
         if (isGattConnected) {
             runCatching { activeGatt?.readRemoteRssi() }
-            if (isNearSessionActive) return
+            return
         } else if (activeGatt == null) {
             connectBackgroundGatt(pairedMac)
         }
@@ -583,6 +589,7 @@ class BleAutoControlService : Service() {
                         protocol = match.protocol,
                         fromGatt = true
                     )
+                    cachedBleSettings = store.loadBleSettings()
                 }
 
                 // 定位 QGJ-V2 (feb0 -> feb1/feb2) 或 QGJ-V1 (ffe1 -> fee2/fee3) 特征值，开启 CCCD 并完成鉴权握手
@@ -1433,6 +1440,15 @@ class BleAutoControlService : Service() {
 
         if (rssi >= currentSettings.rssiThresholdDbm) {
             consecutiveHits++
+            if (consecutiveHits in 1 until REQUIRED_CONSECUTIVE_HITS && source == "GATT_RSSI" && isGattConnected) {
+                // 首次 GATT RSSI 命中靠近阈值后 1.5s 内快速复核一次，避免等待 15s 空闲看门狗
+                scope.launch {
+                    delay(1500L)
+                    if (isGattConnected && !isNearSessionActive) {
+                        runCatching { activeGatt?.readRemoteRssi() }
+                    }
+                }
+            }
             if (consecutiveHits >= REQUIRED_CONSECUTIVE_HITS) {
                 val wasDisconnectedLongEnough = !isNearSessionActive &&
                     (hitNow - disconnectedSinceMs >= currentSettings.cooldownSeconds * 1000L) &&

@@ -450,10 +450,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _dashboardState.update { it.copy(isRefreshing = true, errorBanner = null) }
 
         refreshJob = viewModelScope.launch(vmExceptionHandler) {
-            var lastError: String? = null
-            var bikePhotoUrl: String? = null
-            var statusPhotoUrl: String? = null
-            var pagePhotoUrl: String? = null
+            try {
+                var lastError: String? = null
+                var bikePhotoUrl: String? = null
+                var statusPhotoUrl: String? = null
+                var pagePhotoUrl: String? = null
 
             // 1. 实时车况
             var status: CarStatus? = null
@@ -563,7 +564,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (!imei.isNullOrBlank()) {
                 launch {
                     (api.getFirmVersion(imei) as? ApiResult.Success)?.let { r ->
-                        _profileState.update { it.copy(firmVersion = r.data) }
+                        if (carSwitchGeneration.get() == gen) {
+                            _profileState.update { it.copy(firmVersion = r.data) }
+                        }
                         if (!carId.isNullOrBlank()) {
                             store.upsertCachedVehicle(
                                 CachedVehicleProfile(
@@ -573,7 +576,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     motorCtrlVersion = r.data.motorCtrlVersion
                                 )
                             )
-                            _profileState.update { it.copy(cachedVehicles = store.loadCachedVehicles()) }
+                            if (carSwitchGeneration.get() == gen) {
+                                _profileState.update { it.copy(cachedVehicles = store.loadCachedVehicles()) }
+                            }
                         }
                     }
                 }
@@ -668,19 +673,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             // 5. 充电事件识别 + 电压-电量/电压-里程校准采样 + 高德逆地理编码
             if (status != null) {
                 val (events, calibration) = TelemetryAnalyticsEngine.processStatusSnapshot(store, status)
+                // 充电结束可能清空了过期里程锚点，此处重新读取最新 batterySpec 保持内存同步
+                val latestSpec = store.loadBatterySpec().let { stored ->
+                    if (stored.autoInferredVoltage) stored.copy(nominalVoltage = _dashboardState.value.batterySpec.nominalVoltage)
+                    else stored
+                }
+                if (latestSpec != _dashboardState.value.batterySpec) {
+                    _dashboardState.update { it.copy(batterySpec = latestSpec) }
+                    _profileState.update { it.copy(batterySpec = latestSpec) }
+                }
                 TelemetryAnalyticsEngine.recordVoltageMileageSample(
                     store = store,
                     voltage = status.voltage,
                     totalMileageKm = store.manualTotalMileageKm ?: ridingMileageKm
                 )
                 val vmSamples = store.loadVoltageMileageSamples()
-                val smartCalibration = com.personal.lingdong.data.BatteryCalibrationEngine.evaluate(
+                val smartCalibration = BatteryCalibrationEngine.evaluate(
                     voltage = status.voltage,
                     officialSoc = status.soc,
                     isAccOn = status.acc,
                     isCharging = status.charging,
                     currentTotalMileageKm = store.manualTotalMileageKm ?: ridingMileageKm,
-                    spec = _dashboardState.value.batterySpec,
+                    spec = latestSpec,
                     samples = store.loadVoltageSocSamples(),
                     lastCalibratedSoc = _dashboardState.value.calibrationSummary.calibratedSoc
                 )
@@ -712,15 +726,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             // 6. 电池健康与 SIM 流量
             when (val batRes = api.getBatteryInfo()) {
-                is ApiResult.Success -> _dashboardState.update { it.copy(batteryInfo = batRes.data) }
+                is ApiResult.Success -> if (carSwitchGeneration.get() == gen) {
+                    _dashboardState.update { it.copy(batteryInfo = batRes.data) }
+                }
                 else -> Unit
             }
             val iccid = store.iccid
             if (!iccid.isNullOrBlank()) {
                 (api.getSimDetail(iccid) as? ApiResult.Success)?.let { r ->
-                    _dashboardState.update { it.copy(simDetail = r.data) }
+                    if (carSwitchGeneration.get() == gen) {
+                        _dashboardState.update { it.copy(simDetail = r.data) }
+                    }
                 }
             }
+
+            if (carSwitchGeneration.get() != gen) return@launch
 
             val updatedAt = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
             _dashboardState.update {
@@ -743,6 +763,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             if (_tripsState.value.trips.isEmpty() && !store.frame.isNullOrBlank()) {
                 loadTrips()
+            }
+            } finally {
+                if (carSwitchGeneration.get() == gen) {
+                    _dashboardState.update { it.copy(isRefreshing = false) }
+                }
             }
         }
     }
@@ -776,7 +801,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _dashboardState.update { it.copy(loadingTileKey = tileKey, recentlyCompletedTileKey = null) }
 
         viewModelScope.launch(vmExceptionHandler) {
-            var handedOffToMqttCallback = false
             try {
                 val bleSettings = store.loadBleSettings()
                 val channelMode = bleSettings.controlChannelMode
@@ -887,69 +911,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     ?: store.imeiGps?.takeIf { it.isNotBlank() }
                     ?: store.imei
                 pendingCommandForReceipt = command
-                handedOffToMqttCallback = true
+                val mqttResultDef = kotlinx.coroutines.CompletableDeferred<Pair<Boolean, String>>()
                 mqttManager.sendCommand(command, expectedImei = expectedImei) { success, feedback ->
-                    viewModelScope.launch(vmExceptionHandler) {
-                        try {
-                            DiagnosticLogger.log(
-                                DiagCategory.MQTT,
-                                "UI control executed channel=MQTT cmd=${command.commandKey} ok=$success"
-                            )
-                            val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
-                            val entry = ControlLogEntry(
-                                timestamp = ts,
-                                commandLabel = command.label,
-                                commandKey = command.commandKey,
-                                success = success,
-                                feedback = "[MQTT] $feedback"
-                            )
-                            val nextLogs = (listOf(entry) + store.loadControlLogs()).take(50)
-                            store.saveControlLogs(nextLogs)
-                            _profileState.update { it.copy(controlLogs = nextLogs) }
+                    mqttResultDef.complete(success to feedback)
+                }
+                val (success, feedback) = kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    mqttResultDef.await()
+                } ?: (false to "指令发送超时，请稍后重试")
 
-                            if (!success) {
-                                pendingCommandForReceipt = null
-                                delay(250L)
-                                _dashboardState.update { it.copy(loadingTileKey = null) }
-                                showToast("$feedback [MQTT]")
-                                delay(1600L)
-                                refreshCarStatusOnly()
-                                return@launch
-                            }
+                DiagnosticLogger.log(
+                    DiagCategory.MQTT,
+                    "UI control executed channel=MQTT cmd=${command.commandKey} ok=$success"
+                )
+                val ts = SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA).format(Date())
+                val entry = ControlLogEntry(
+                    timestamp = ts,
+                    commandLabel = command.label,
+                    commandKey = command.commandKey,
+                    success = success,
+                    feedback = "[MQTT] $feedback"
+                )
+                val nextLogs = (listOf(entry) + store.loadControlLogs()).take(50)
+                store.saveControlLogs(nextLogs)
+                _profileState.update { it.copy(controlLogs = nextLogs) }
 
-                            delay(320L)
-                            _dashboardState.update {
-                                it.copy(loadingTileKey = null, recentlyCompletedTileKey = tileKey)
-                            }
-                            val isMqttOnline = mqttManager.state.value.state == MqttConnectionState.CONNECTED
-                            showToast(
-                                if (isMqttOnline) "「${command.label}」已通过云端发送，等待车辆响应 [MQTT]"
-                                else "$feedback [MQTT]"
-                            )
+                if (!success) {
+                    pendingCommandForReceipt = null
+                    delay(250L)
+                    _dashboardState.update { it.copy(loadingTileKey = null) }
+                    showToast("$feedback [MQTT]")
+                    delay(1600L)
+                    refreshCarStatusOnly()
+                    return@launch
+                }
 
-                            delay(1800L)
-                            val stillWaiting = pendingCommandForReceipt == command
-                            if (stillWaiting) {
-                                val refreshed = refreshCarStatusOnly()
-                                pendingCommandForReceipt = null
-                                if (refreshed != null) {
-                                    val confirmedMsg = confirmMessageForCommand(command, refreshed)
-                                    if (confirmedMsg != null) showToast("$confirmedMsg [MQTT]")
-                                }
-                            }
-                            delay(500L)
-                            if (_dashboardState.value.recentlyCompletedTileKey == tileKey) {
-                                _dashboardState.update { it.copy(recentlyCompletedTileKey = null) }
-                            }
-                        } finally {
-                            if (_dashboardState.value.loadingTileKey == tileKey) {
-                                _dashboardState.update { it.copy(loadingTileKey = null) }
-                            }
-                        }
+                delay(320L)
+                _dashboardState.update {
+                    it.copy(loadingTileKey = null, recentlyCompletedTileKey = tileKey)
+                }
+                val isMqttOnline = mqttManager.state.value.state == MqttConnectionState.CONNECTED
+                showToast(
+                    if (isMqttOnline) "「${command.label}」已通过云端发送，等待车辆响应 [MQTT]"
+                    else "$feedback [MQTT]"
+                )
+
+                delay(1800L)
+                val stillWaiting = pendingCommandForReceipt == command
+                if (stillWaiting) {
+                    val refreshed = refreshCarStatusOnly()
+                    pendingCommandForReceipt = null
+                    if (refreshed != null) {
+                        val confirmedMsg = confirmMessageForCommand(command, refreshed)
+                        if (confirmedMsg != null) showToast("$confirmedMsg [MQTT]")
                     }
                 }
+                delay(500L)
+                if (_dashboardState.value.recentlyCompletedTileKey == tileKey) {
+                    _dashboardState.update { it.copy(recentlyCompletedTileKey = null) }
+                }
             } finally {
-                if (!handedOffToMqttCallback && _dashboardState.value.loadingTileKey == tileKey) {
+                if (_dashboardState.value.loadingTileKey == tileKey) {
                     _dashboardState.update { it.copy(loadingTileKey = null) }
                 }
             }
@@ -969,6 +990,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 var updatedSnapshot: CarStatus? = null
                 _dashboardState.update { state ->
+                    updatedSnapshot = null
                     val current = state.carStatus ?: return@update state
                     val expectedImei = current.imeiGps?.takeIf { it.isNotBlank() } ?: current.imei
                     if (topicImei.isNotBlank() && expectedImei.isNotBlank() && topicImei != expectedImei) {
@@ -1096,7 +1118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _tripsState.value = TripsUiState()
         } else {
-            _dashboardState.update { it.copy(activeCar = car) }
+            _dashboardState.update { it.copy(activeCar = car, isRefreshing = false) }
             _profileState.update { it.copy(bleSettings = reloadedBle) }
         }
         switchCarJob = viewModelScope.launch(vmExceptionHandler) {
@@ -1674,36 +1696,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val CUSTOM_SHORTCUT_LABEL_PREFIX = "@custom:"
-    }
-
-    fun handleShortcutIntent(carId: String?, commandKey: String?, channelKey: String?) {
-        if (!store.isLoggedIn() || commandKey.isNullOrBlank()) return
-        val cmd = VehicleCommand.entries.firstOrNull { it.commandKey == commandKey } ?: return
-        val channel = ShortcutChannel.fromKey(channelKey)
-        DiagnosticLogger.log(DiagCategory.INFO, "Shortcut triggered cmd=${cmd.commandKey} channel=${channel.key}")
-
-        if (channel == ShortcutChannel.BLE) {
-            viewModelScope.launch {
-                if (com.personal.lingdong.service.BleAutoControlService.isBleGattReady()) {
-                    val res = com.personal.lingdong.service.BleAutoControlService.sendCommandViaActiveBle(cmd)
-                    if (res?.success == true) {
-                        showToast("「${cmd.label}」已通过蓝牙执行 [BLE]")
-                        return@launch
-                    }
-                }
-                showToast("蓝牙未连接或写入失败，尝试云端回退 [MQTT]")
-                executeControlTile(cmd.commandKey, cmd)
-            }
-            return
-        }
-
-        if (!carId.isNullOrBlank()) {
-            val targetCar = _dashboardState.value.cars.firstOrNull { it.carId == carId }
-            if (targetCar != null && targetCar.carId != _dashboardState.value.activeCar?.carId) {
-                selectActiveCar(targetCar)
-            }
-        }
-        executeControlTile(cmd.commandKey, cmd)
     }
 
     fun logout() {
