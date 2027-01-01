@@ -1396,10 +1396,7 @@ internal fun BleSettingsSheet(
     }
 
     fun openBatteryOptimizationSettings() {
-        val intent = android.content.Intent(
-            android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS
-        ).apply { addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK) }
-        runCatching { context.startActivity(intent) }.onFailure { openAppDetailsSettings() }
+        com.personal.lingdong.data.KeepAliveHelper.requestIgnoreBatteryOptimizations(context)
     }
 
     fun checkBlePermGranted(): Boolean = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -1418,21 +1415,26 @@ internal fun BleSettingsSheet(
         androidx.core.content.ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
     } else true
 
-    fun checkBatteryIgnored(): Boolean {
-        val pm = context.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
-        return pm?.isIgnoringBatteryOptimizations(context.packageName) == true
-    }
+    fun checkBatteryIgnored(): Boolean =
+        com.personal.lingdong.data.KeepAliveHelper.isIgnoringBatteryOptimizations(context)
+
+    fun checkCompanionAssociated(): Boolean =
+        com.personal.lingdong.data.KeepAliveHelper.isCompanionDeviceAssociated(context, settings.pairedDeviceMac)
 
     var blePermGranted by remember { mutableStateOf(checkBlePermGranted()) }
     var btEnabled by remember { mutableStateOf(checkBtEnabled()) }
     var notifGranted by remember { mutableStateOf(checkNotificationGranted()) }
     var batteryIgnored by remember { mutableStateOf(checkBatteryIgnored()) }
+    var companionAssociated by remember(settings.pairedDeviceMac) { mutableStateOf(checkCompanionAssociated()) }
+    var companionBusy by remember { mutableStateOf(false) }
+    var companionHint by remember(settings.pairedDeviceMac) { mutableStateOf<String?>(null) }
 
     fun refreshPermissionStates() {
         blePermGranted = checkBlePermGranted()
         btEnabled = checkBtEnabled()
         notifGranted = checkNotificationGranted()
         batteryIgnored = checkBatteryIgnored()
+        companionAssociated = checkCompanionAssociated()
     }
 
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
@@ -1452,6 +1454,14 @@ internal fun BleSettingsSheet(
         contract = ActivityResultContracts.StartActivityForResult()
     ) {
         refreshPermissionStates()
+    }
+
+    val companionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) {
+        companionBusy = false
+        refreshPermissionStates()
+        companionHint = if (companionAssociated) "已绑定系统蓝牙伴侣设备" else "已取消或未完成系统伴侣绑定"
     }
 
     val blePermissionLauncher = rememberLauncherForActivityResult(
@@ -1740,12 +1750,92 @@ internal fun BleSettingsSheet(
                                         shape = RoundedCornerShape(10.dp),
                                         border = BorderStroke(1.dp, colors.warning.copy(alpha = 0.7f))
                                     ) {
-                                        Text("去开启", style = LingDongType.Caption, color = colors.warning)
+                                        Text("一键豁免", style = LingDongType.Caption, color = colors.warning)
                                     }
                                 }
                             }
                         }
                     }
+
+                    HorizontalDivider(color = colors.borderSubtle.copy(alpha = 0.7f))
+
+                    // 系统蓝牙伴侣设备绑定（Android 原生防杀豁免）+ 开机自启恢复说明
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "系统蓝牙伴侣绑定",
+                                style = LingDongType.Body,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.textPrimary
+                            )
+                            Text(
+                                text = when {
+                                    companionAssociated -> "已注册系统伴侣设备 · 后台唤醒防杀已增强"
+                                    !hasMac -> "识别车辆蓝牙后可绑定，提升息屏后台存活率"
+                                    else -> "靠近车辆时点右侧绑定，获取系统级后台豁免"
+                                },
+                                style = LingDongType.Caption,
+                                color = if (companionAssociated) colors.accentElectric else colors.textTertiary
+                            )
+                        }
+                        if (companionAssociated) {
+                            Text("已绑定", style = LingDongType.Caption, color = colors.accentElectric)
+                        } else if (hasMac) {
+                            OutlinedButton(
+                                enabled = !companionBusy,
+                                onClick = {
+                                    requestPermissionsAndRun(includeNotification = false) {
+                                        companionBusy = true
+                                        companionHint = "正在搜索附近车机并拉起系统伴侣绑定..."
+                                        com.personal.lingdong.data.KeepAliveHelper.requestCompanionAssociation(
+                                            context = context,
+                                            mac = settings.pairedDeviceMac,
+                                            mainExecutor = androidx.core.content.ContextCompat.getMainExecutor(context),
+                                            onIntentSenderReady = { sender ->
+                                                runCatching {
+                                                    companionLauncher.launch(
+                                                        androidx.activity.result.IntentSenderRequest.Builder(sender).build()
+                                                    )
+                                                }.onFailure {
+                                                    companionBusy = false
+                                                    companionHint = "拉起系统绑定弹窗失败"
+                                                }
+                                            },
+                                            onAssociated = {
+                                                companionBusy = false
+                                                refreshPermissionStates()
+                                                companionHint = "已绑定系统蓝牙伴侣设备"
+                                            },
+                                            onFailure = { msg ->
+                                                companionBusy = false
+                                                companionHint = msg
+                                            }
+                                        )
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, colors.accentElectric.copy(alpha = 0.55f))
+                            ) {
+                                Text(
+                                    text = if (companionBusy) "搜索中" else "系统绑定",
+                                    style = LingDongType.Caption,
+                                    color = colors.accentElectric
+                                )
+                            }
+                        }
+                    }
+                    companionHint?.let { hint ->
+                        Text(text = hint, style = LingDongType.Caption, color = colors.textSecondary)
+                    }
+                    Text(
+                        text = "已支持开机/升级后自动恢复守护；OriginOS 等国产系统建议同时开启「自启动」并锁定多任务卡片。",
+                        style = LingDongType.Caption,
+                        color = colors.textTertiary
+                    )
                 }
             }
 
