@@ -104,6 +104,7 @@ data class CarStatus(
     val totalMileage: Double?,
     val lat: Double?,
     val lng: Double?,
+    val speed: Double? = null,
     val isGps: Boolean = true,
     val updateTime: String?,
     val carPhoto: String? = null,
@@ -433,7 +434,7 @@ data class OfflineTripCache(
 )
 
 enum class BleRssiThreshold(val dbm: Int, val label: String) {
-    NEAR(-60, "约 1-2 米 (-60dBm)"),
+    NEAR(-55, "约 1-2 米 (-55dBm)"),
     MEDIUM(-68, "约 3-5 米 (-68dBm)"),
     FAR(-75, "约 6-10 米 (-75dBm)");
 

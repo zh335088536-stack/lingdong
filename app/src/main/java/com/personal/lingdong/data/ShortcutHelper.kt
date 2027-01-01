@@ -9,6 +9,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
@@ -62,14 +63,18 @@ object ShortcutHelper {
         val shortLabel = finalLabel.take(8)
         val longLabel = finalLabel.take(14)
 
-        val shortcutId = "lingdong_v2_${cleanCarId}_${command.commandKey}_${channel.key}"
+        val shortcutId = buildShortcutId(cleanCarId, command, channel)
+        val shortcutUri = buildShortcutUri(cleanCarId, command, channel)
 
         val execToken = (context.applicationContext as? LingDongApp)
             ?.credentialStore?.getOrCreateShortcutExecToken()
             ?: SecureCredentialStore(context).getOrCreateShortcutExecToken()
 
+        // 必须设置唯一 data URI：Android Intent.filterEquals() 不比较 extras，
+        // 若缺少 data URI，vivo OriginOS 等桌面会把不同车辆的同功能快捷方式判重并相互覆盖。
         val intent = Intent(context, ShortcutExecActivity::class.java).apply {
             action = ACTION_EXEC_SHORTCUT
+            data = shortcutUri
             putExtra(EXTRA_CAR_ID, cleanCarId)
             putExtra(EXTRA_CAR_LABEL, finalLabel)
             putExtra(EXTRA_COMMAND_KEY, command.commandKey)
@@ -77,6 +82,11 @@ object ShortcutHelper {
             putExtra(EXTRA_EXEC_TOKEN, execToken)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION)
         }
+
+        DiagnosticLogger.log(
+            DiagCategory.INFO,
+            "pinVehicleShortcut id=$shortcutId cmd=${command.commandKey} ch=${channel.key}"
+        )
 
         val iconBitmap = renderShortcutIconBitmap(command, channel, cleanBadge)
         val icon = IconCompat.createWithAdaptiveBitmap(iconBitmap)
@@ -94,6 +104,24 @@ object ShortcutHelper {
         } else {
             false to "未能添加快捷方式，请检查系统桌面权限"
         }
+    }
+
+    internal fun buildShortcutId(
+        carId: String,
+        command: VehicleCommand,
+        channel: ShortcutChannel
+    ): String {
+        val safeCarId = carId.trim().ifBlank { "default" }.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return "lingdong_v3_${safeCarId}_${command.commandKey}_${channel.key}"
+    }
+
+    internal fun buildShortcutUri(
+        carId: String,
+        command: VehicleCommand,
+        channel: ShortcutChannel
+    ): Uri {
+        val safeCarId = Uri.encode(carId.trim().ifBlank { "default" })
+        return Uri.parse("lingdong://shortcut/$safeCarId/${command.commandKey}/${channel.key}")
     }
 
     /**
@@ -193,9 +221,9 @@ object ShortcutHelper {
             }
         }
 
-        // 右下角叠加 2 字符车辆角标（处于安全区内部，不会被圆形/圆角图标裁切）
+        // 左上角叠加 2 字符车辆角标（位于 AdaptiveIcon 安全区内，避开系统强制覆盖在右下角的应用小图标）
         val tag = badgeText.ifBlank { if (channel == ShortcutChannel.BLE) "BT" else "云" }
-        val badgeRect = RectF(size - 92f, size - 78f, size - 36f, size - 40f)
+        val badgeRect = RectF(42f, 40f, 100f, 76f)
         val badgeBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(230, 15, 23, 42)
             style = Paint.Style.FILL
@@ -204,7 +232,7 @@ object ShortcutHelper {
 
         val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = 23f
+            textSize = 22f
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }

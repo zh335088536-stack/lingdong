@@ -1975,7 +1975,7 @@ internal fun BleSettingsSheet(
                             ) {
                                 com.personal.lingdong.data.model.BleRssiThreshold.entries.forEach { level ->
                                     val compactText = when (level) {
-                                        com.personal.lingdong.data.model.BleRssiThreshold.NEAR -> "1-2m\n-60dBm"
+                                        com.personal.lingdong.data.model.BleRssiThreshold.NEAR -> "1-2m\n-55dBm"
                                         com.personal.lingdong.data.model.BleRssiThreshold.MEDIUM -> "3-5m\n-68dBm"
                                         com.personal.lingdong.data.model.BleRssiThreshold.FAR -> "6-10m\n-75dBm"
                                     }

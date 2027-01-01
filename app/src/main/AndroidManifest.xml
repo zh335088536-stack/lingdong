@@ -65,6 +65,11 @@
                 <action android:name="com.personal.lingdong.action.EXEC_SHORTCUT" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="com.personal.lingdong.action.EXEC_SHORTCUT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="lingdong" android:host="shortcut" />
+            </intent-filter>
         </activity>
 
         <!-- 按需启动的 BLE 近场无感控车前台服务（关闭开关立即停止） -->

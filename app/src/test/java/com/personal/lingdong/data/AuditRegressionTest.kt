@@ -7,8 +7,12 @@ import com.personal.lingdong.data.ble.EcuState
 import com.personal.lingdong.data.ble.Fee5AuthCodec
 import com.personal.lingdong.data.model.BatteryChemistry
 import com.personal.lingdong.data.model.BatterySpecConfig
+import com.personal.lingdong.data.model.BleRssiThreshold
+import com.personal.lingdong.data.model.VehicleCommand
 import com.personal.lingdong.data.model.VoltageSocSample
+import com.personal.lingdong.data.mqtt.MqttStatusSnapshot
 import com.personal.lingdong.data.network.AppUpdateChecker
+import com.personal.lingdong.service.BleAutoControlService
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -151,5 +155,56 @@ class AuditRegressionTest {
         val (backLat, backLng) = CoordTransform.gcj02ToWgs84(gcjLat, gcjLng)
         assertTrue(abs(backLat - 39.9042) < 0.0001)
         assertTrue(abs(backLng - 116.4074) < 0.0001)
+    }
+
+    @Test
+    fun bleAutoControl_mqttStopLockRequiresExactStateConfirmation() {
+        val stopLock = listOf(VehicleCommand.STOP, VehicleCommand.LOCK)
+        // 假成功场景：回执到了但仍是 acc=true, defence=false
+        assertFalse(
+            BleAutoControlService.matchesExpectedMqttState(
+                stopLock,
+                MqttStatusSnapshot(arrivalMs = 1000L, acc = true, defenceStatus = false)
+            )
+        )
+        // 中间态：仅关电尚未设防
+        assertFalse(
+            BleAutoControlService.matchesExpectedMqttState(
+                stopLock,
+                MqttStatusSnapshot(arrivalMs = 1001L, acc = false, defenceStatus = false)
+            )
+        )
+        // 真正生效：acc=false 且 defence=true
+        assertTrue(
+            BleAutoControlService.matchesExpectedMqttState(
+                stopLock,
+                MqttStatusSnapshot(arrivalMs = 1002L, acc = false, defenceStatus = true)
+            )
+        )
+        // 近距离阈值已收紧至 -55dBm
+        assertEquals(-55, BleRssiThreshold.NEAR.dbm)
+    }
+
+    @Test
+    fun shortcutHelper_generatesDistinctIdsForDifferentCars() {
+        val idCarA = ShortcutHelper.buildShortcutId("car_fengshen", VehicleCommand.START, com.personal.lingdong.data.model.ShortcutChannel.BLE)
+        val idCarB = ShortcutHelper.buildShortcutId("car_chitu", VehicleCommand.START, com.personal.lingdong.data.model.ShortcutChannel.BLE)
+        assertFalse("Different cars must not share shortcutId", idCarA == idCarB)
+        assertTrue(idCarA.contains("car_fengshen"))
+        assertTrue(idCarB.contains("car_chitu"))
+    }
+
+    @Test
+    fun fee5ProtocolKeys_xorDecodeRoundTrips() {
+        val sampleHex = "0123456789ABCDEF0011223344556677"
+        val keyName = "PROTOCOL_85_BB"
+        val seed = keyName.hashCode()
+        val encoded = ByteArray(16) { idx ->
+            val raw = sampleHex.substring(idx * 2, idx * 2 + 2).toInt(16)
+            val mask = ((seed + idx * 31) xor 0x5A) and 0xFF
+            (raw xor mask).toByte()
+        }
+        assertEquals(sampleHex, com.personal.lingdong.data.ble.Fee5ProtocolKeys.decodeEncKey(keyName, encoded))
+        assertEquals("", com.personal.lingdong.data.ble.Fee5ProtocolKeys.decodeEncKey(keyName, ByteArray(0)))
     }
 }

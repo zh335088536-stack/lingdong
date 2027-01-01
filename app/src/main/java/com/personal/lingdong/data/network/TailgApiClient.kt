@@ -232,6 +232,7 @@ class TailgApiClient(
                 totalMileage = obj.doubleOrNull("totalMileage") ?: obj.doubleOrNull("sumMileage"),
                 lat = obj.doubleOrNull("lat") ?: obj.doubleOrNull("latitude"),
                 lng = obj.doubleOrNull("lng") ?: obj.doubleOrNull("longitude"),
+                speed = obj.doubleOrNull("speed") ?: obj.doubleOrNull("gpsSpeed"),
                 isGps = obj.boolOrDefault("isGps", true),
                 updateTime = obj.strOrNull("gpsReportTime") ?: obj.strOrNull("updateTime"),
                 carPhoto = obj.strOrNull("carPhoto") ?: obj.strOrNull("carImg"),

@@ -286,6 +286,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _dashboardState.update { it.copy(isRefreshing = false, loadingTileKey = null) }
     }
     private var isAppInForeground = true
+    @Volatile
+    private var lastFullRefreshCompletedMs = 0L
+    @Volatile
+    private var lastMetadataRefreshCarId: String? = null
+    @Volatile
+    private var lastMetadataRefreshMs = 0L
     private var pollingJob: Job? = null
     private var refreshJob: Job? = null
     private var switchCarJob: Job? = null
@@ -443,6 +449,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshDashboard(force: Boolean = false) {
         if (!store.isLoggedIn()) return
         if (!force && _dashboardState.value.isRefreshing) return
+        val nowMs = System.currentTimeMillis()
+        if (!force && lastFullRefreshCompletedMs > 0L && nowMs - lastFullRefreshCompletedMs < FULL_REFRESH_DEDUPE_MS) {
+            return
+        }
         if (force) {
             refreshJob?.cancel()
         }
@@ -528,7 +538,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _profileState.update { it.copy(fallbackFrame = frameFallback) }
             }
 
-            if (!carId.isNullOrBlank()) {
+            val shouldFetchSlowMetadata = force ||
+                carId.isNullOrBlank() ||
+                carId != lastMetadataRefreshCarId ||
+                (System.currentTimeMillis() - lastMetadataRefreshMs >= METADATA_CACHE_WINDOW_MS)
+
+            if (!carId.isNullOrBlank() && shouldFetchSlowMetadata) {
                 when (val bikeRes = api.getBikeInfo(carId)) {
                     is ApiResult.Success -> {
                         bikePhotoUrl = bikeRes.data.carPhoto?.takeIf { it.startsWith("https://", true) }
@@ -561,7 +576,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            if (!imei.isNullOrBlank()) {
+            if (!imei.isNullOrBlank() && shouldFetchSlowMetadata) {
                 launch {
                     (api.getFirmVersion(imei) as? ApiResult.Success)?.let { r ->
                         if (carSwitchGeneration.get() == gen) {
@@ -724,24 +739,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            // 6. 电池健康与 SIM 流量
-            when (val batRes = api.getBatteryInfo()) {
-                is ApiResult.Success -> if (carSwitchGeneration.get() == gen) {
-                    _dashboardState.update { it.copy(batteryInfo = batRes.data) }
-                }
-                else -> Unit
-            }
-            val iccid = store.iccid
-            if (!iccid.isNullOrBlank()) {
-                (api.getSimDetail(iccid) as? ApiResult.Success)?.let { r ->
-                    if (carSwitchGeneration.get() == gen) {
-                        _dashboardState.update { it.copy(simDetail = r.data) }
+            // 6. 电池健康与 SIM 流量（非强制刷新复用 5 分钟缓存窗口，避免重复拉取 8 个接口）
+            if (shouldFetchSlowMetadata) {
+                when (val batRes = api.getBatteryInfo()) {
+                    is ApiResult.Success -> if (carSwitchGeneration.get() == gen) {
+                        _dashboardState.update { it.copy(batteryInfo = batRes.data) }
                     }
+                    else -> Unit
+                }
+                val iccid = store.iccid
+                if (!iccid.isNullOrBlank()) {
+                    (api.getSimDetail(iccid) as? ApiResult.Success)?.let { r ->
+                        if (carSwitchGeneration.get() == gen) {
+                            _dashboardState.update { it.copy(simDetail = r.data) }
+                        }
+                    }
+                }
+                if (!carId.isNullOrBlank()) {
+                    lastMetadataRefreshCarId = carId
+                    lastMetadataRefreshMs = System.currentTimeMillis()
                 }
             }
 
             if (carSwitchGeneration.get() != gen) return@launch
 
+            lastFullRefreshCompletedMs = System.currentTimeMillis()
             val updatedAt = SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date())
             _dashboardState.update {
                 it.copy(
@@ -1092,6 +1114,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         store.saveCarInfo(car)
         val reloadedBle = store.loadBleSettings()
         if (prevCarId != car.carId) {
+            lastFullRefreshCompletedMs = 0L
+            lastMetadataRefreshCarId = null
+            lastMetadataRefreshMs = 0L
             mqttManager.disconnect()
             store.mqHost = null
             store.mqPort = null
@@ -1704,11 +1729,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     companion object {
         const val CUSTOM_SHORTCUT_LABEL_PREFIX = "@custom:"
+        private const val FULL_REFRESH_DEDUPE_MS = 40_000L
+        private const val METADATA_CACHE_WINDOW_MS = 300_000L
     }
 
     fun logout() {
         carSwitchGeneration.incrementAndGet()
         pendingCommandForReceipt = null
+        lastFullRefreshCompletedMs = 0L
+        lastMetadataRefreshCarId = null
+        lastMetadataRefreshMs = 0L
         pollingJob?.cancel()
         refreshJob?.cancel()
         switchCarJob?.cancel()

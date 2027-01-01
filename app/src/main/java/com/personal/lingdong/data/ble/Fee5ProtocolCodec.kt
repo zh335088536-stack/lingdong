@@ -80,21 +80,33 @@ object Fee5AuthCodec {
 object Fee5ProtocolKeys {
     fun resolveKey(protocol: BleProtocolType, modelType: Int?): String? {
         val raw = when (protocol) {
-            BleProtocolType.FRAME_78 -> BuildConfig.PROTOCOL_78_KEY
+            BleProtocolType.FRAME_78 -> decodeEncKey("PROTOCOL_78_KEY", BuildConfig.PROTOCOL_78_KEY_ENC)
             BleProtocolType.FRAME_85 -> when (modelType) {
-                3, 401 -> BuildConfig.PROTOCOL_85_BB
-                10, 14, 928 -> BuildConfig.PROTOCOL_85_JW
-                1501 -> BuildConfig.PROTOCOL_85_JD
-                1601 -> BuildConfig.PROTOCOL_85_AX
-                1701 -> BuildConfig.PROTOCOL_85_HJ
-                2103 -> BuildConfig.PROTOCOL_85_XL
-                2201 -> BuildConfig.PROTOCOL_85_YY
-                else -> BuildConfig.PROTOCOL_85_BB.trim().takeIf(::isValidKey)
-                    ?: BuildConfig.PROTOCOL_85_JW.trim()
+                3, 401 -> decodeEncKey("PROTOCOL_85_BB", BuildConfig.PROTOCOL_85_BB_ENC)
+                10, 14, 928 -> decodeEncKey("PROTOCOL_85_JW", BuildConfig.PROTOCOL_85_JW_ENC)
+                1501 -> decodeEncKey("PROTOCOL_85_JD", BuildConfig.PROTOCOL_85_JD_ENC)
+                1601 -> decodeEncKey("PROTOCOL_85_AX", BuildConfig.PROTOCOL_85_AX_ENC)
+                1701 -> decodeEncKey("PROTOCOL_85_HJ", BuildConfig.PROTOCOL_85_HJ_ENC)
+                2103 -> decodeEncKey("PROTOCOL_85_XL", BuildConfig.PROTOCOL_85_XL_ENC)
+                2201 -> decodeEncKey("PROTOCOL_85_YY", BuildConfig.PROTOCOL_85_YY_ENC)
+                else -> decodeEncKey("PROTOCOL_85_BB", BuildConfig.PROTOCOL_85_BB_ENC).takeIf(::isValidKey)
+                    ?: decodeEncKey("PROTOCOL_85_JW", BuildConfig.PROTOCOL_85_JW_ENC)
             }
             BleProtocolType.QGJ -> ""
         }.trim()
         return raw.takeIf(::isValidKey)
+    }
+
+    internal fun decodeEncKey(keyName: String, encoded: ByteArray): String {
+        if (encoded.size != 16) return ""
+        val seed = keyName.hashCode()
+        val sb = StringBuilder(32)
+        for (idx in 0 until 16) {
+            val mask = ((seed + idx * 31) xor 0x5A) and 0xFF
+            val plain = (encoded[idx].toInt() and 0xFF) xor mask
+            sb.append(String.format(Locale.US, "%02X", plain))
+        }
+        return sb.toString()
     }
 
     fun isValidKey(key: String): Boolean =

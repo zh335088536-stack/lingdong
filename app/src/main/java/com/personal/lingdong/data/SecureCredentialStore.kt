@@ -308,7 +308,9 @@ class SecureCredentialStore(context: Context) {
             autoStartAfterUnlock = autoUnlock && prefs.getBoolean(KEY_BLE_AUTO_START, false),
             leaveAction = com.personal.lingdong.data.model.BleLeaveAction.fromKey(prefs.getString(KEY_BLE_LEAVE_ACTION, null)),
             leaveDelaySeconds = prefs.getInt(KEY_BLE_LEAVE_DELAY_SEC, 15).coerceIn(5, 120),
-            rssiThresholdDbm = prefs.getInt(KEY_BLE_RSSI_THRESHOLD, -68).coerceIn(-85, -45),
+            rssiThresholdDbm = prefs.getInt(KEY_BLE_RSSI_THRESHOLD, -68)
+                .let { if (it == -60) -55 else it }
+                .coerceIn(-85, -45),
             cooldownSeconds = prefs.getInt(KEY_BLE_COOLDOWN_SEC, 30).coerceIn(10, 300),
             nearSeatOpen = prefs.getBoolean(KEY_BLE_NEAR_SEAT, false),
             protocol = manualProto ?: detectedProto ?: legacyProto,

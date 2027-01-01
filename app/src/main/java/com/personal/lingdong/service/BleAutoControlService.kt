@@ -87,6 +87,7 @@ class BleAutoControlService : Service() {
     private var watchdogJob: Job? = null
     private var burstRescanJob: Job? = null
     private var gattReconnectJob: Job? = null
+    private var fastRssiCheckJob: Job? = null
     private var activeMonitoredMac: String? = null
 
     @Volatile
@@ -177,6 +178,18 @@ class BleAutoControlService : Service() {
 
     @Volatile
     private var consecutiveHits = 0
+
+    @Volatile
+    private var lastConsecutiveHitMs = 0L
+
+    @Volatile
+    private var lastKnownLat: Double? = null
+
+    @Volatile
+    private var lastKnownLng: Double? = null
+
+    @Volatile
+    private var lastKnownPosMs: Long = 0L
 
     @Volatile
     private var isNearSessionActive = false
@@ -347,6 +360,7 @@ class BleAutoControlService : Service() {
         disconnectedSinceMs = now - (settings.cooldownSeconds * 1000L)
         isNearSessionActive = false
         consecutiveHits = 0
+        lastConsecutiveHitMs = 0L
         targetHitCount = 0
         lastNearSignalMs = 0L
         leaveHandledForCurrentDisconnect = true
@@ -389,6 +403,7 @@ class BleAutoControlService : Service() {
                 if (isNearSessionActive && awayMs >= leaveThresholdMs) {
                     isNearSessionActive = false
                     consecutiveHits = 0
+                    lastConsecutiveHitMs = 0L
                     disconnectedSinceMs = t
                     _liveProximity.value = _liveProximity.value.copy(
                         isMonitoring = true,
@@ -1410,18 +1425,65 @@ class BleAutoControlService : Service() {
         }
 
         if (sentCount > 0) {
-            // 使用 StateFlow.first 即时响应 S_APP/STATUS 到达（修复 200ms 轮询边界漏判），保持全局 MQTT 长连接不关闭
-            val receiptArrived = withTimeoutOrNull(MQTT_RECEIPT_WAIT_MS) {
-                mqtt.lastStatusArrivalMs.first { it > beforeStatusMs }
-                true
-            } ?: false
+            val requiresStateConfirm = commands.any {
+                it == VehicleCommand.STOP ||
+                    it == VehicleCommand.LOCK ||
+                    it == VehicleCommand.UNLOCK ||
+                    it == VehicleCommand.START
+            }
+            // 等待 S_APP/STATUS 回执并校验目标状态真正生效（如 stop+lock 必须确认 afterAcc==false && afterDef==true）
+            val stateConfirmed = if (requiresStateConfirm) {
+                withTimeoutOrNull(MQTT_RECEIPT_WAIT_MS) {
+                    mqtt.lastStatusSnapshot.first {
+                        it.arrivalMs > beforeStatusMs && matchesExpectedMqttState(commands, it)
+                    }
+                    true
+                } ?: false
+            } else {
+                withTimeoutOrNull(MQTT_RECEIPT_WAIT_MS) {
+                    mqtt.lastStatusArrivalMs.first { it > beforeStatusMs }
+                    true
+                } ?: false
+            }
             val afterSnap = mqtt.lastStatusSnapshot.value
+            val receiptArrived = afterSnap.arrivalMs > beforeStatusMs
             DiagnosticLogger.log(
                 DiagCategory.MQTT,
-                "source=AUTO_BLE globalMqtt fallback sent=$sentCount/${commands.size} receiptArrived=$receiptArrived beforeAcc=${beforeSnap.acc} afterAcc=${afterSnap.acc} beforeDef=${beforeSnap.defenceStatus} afterDef=${afterSnap.defenceStatus} accChanged=${beforeSnap.acc != afterSnap.acc} defChanged=${beforeSnap.defenceStatus != afterSnap.defenceStatus} keepAlive=true"
+                "source=AUTO_BLE globalMqtt fallback sent=$sentCount/${commands.size} receiptArrived=$receiptArrived stateConfirmed=$stateConfirmed beforeAcc=${beforeSnap.acc} afterAcc=${afterSnap.acc} beforeDef=${beforeSnap.defenceStatus} afterDef=${afterSnap.defenceStatus} accChanged=${beforeSnap.acc != afterSnap.acc} defChanged=${beforeSnap.defenceStatus != afterSnap.defenceStatus} keepAlive=true"
             )
+            return if (requiresStateConfirm) stateConfirmed else true
         }
-        return sentCount > 0
+        return false
+    }
+
+    private fun freshMqttSnapshot(nowMs: Long): com.personal.lingdong.data.mqtt.MqttStatusSnapshot? {
+        val snap = (application as LingDongApp).mqttManager.lastStatusSnapshot.value
+        return snap.takeIf { it.arrivalMs > 0L && nowMs - it.arrivalMs <= MQTT_SNAPSHOT_MAX_AGE_MS }
+    }
+
+    private fun recordAndCheckMovement(
+        lat: Double?,
+        lng: Double?,
+        speed: Double?,
+        nowMs: Long
+    ): Boolean {
+        val speedMoving = speed != null && speed > MOVING_SPEED_THRESHOLD
+        var posMoving = false
+        if (lat != null && lng != null && lat != 0.0 && lng != 0.0) {
+            val prevLat = lastKnownLat
+            val prevLng = lastKnownLng
+            val prevMs = lastKnownPosMs
+            if (prevLat != null && prevLng != null && prevMs > 0L && nowMs - prevMs in 1L..MOVING_POS_WINDOW_MS) {
+                val movedMeters = haversineMeters(prevLat, prevLng, lat, lng)
+                if (movedMeters > STATIONARY_MAX_DRIFT_METERS) {
+                    posMoving = true
+                }
+            }
+            lastKnownLat = lat
+            lastKnownLng = lng
+            lastKnownPosMs = nowMs
+        }
+        return speedMoving || posMoving
     }
 
     private fun handleTargetSignal(rssi: Int, source: String) {
@@ -1439,13 +1501,20 @@ class BleAutoControlService : Service() {
         }
 
         if (rssi >= currentSettings.rssiThresholdDbm) {
+            // 连续命中必须在时间窗内完成，防止边界偶发毛刺跨分钟累积误触发
+            if (lastConsecutiveHitMs > 0L && hitNow - lastConsecutiveHitMs > CONSECUTIVE_HIT_WINDOW_MS) {
+                consecutiveHits = 0
+            }
+            lastConsecutiveHitMs = hitNow
             consecutiveHits++
             if (consecutiveHits in 1 until REQUIRED_CONSECUTIVE_HITS && source == "GATT_RSSI" && isGattConnected) {
-                // 首次 GATT RSSI 命中靠近阈值后 1.5s 内快速复核一次，避免等待 15s 空闲看门狗
-                scope.launch {
-                    delay(1500L)
-                    if (isGattConnected && !isNearSessionActive) {
-                        runCatching { activeGatt?.readRemoteRssi() }
+                // GATT RSSI 命中靠近阈值后 1.5s 内快速复核，单飞防叠加强制节流
+                if (fastRssiCheckJob?.isActive != true) {
+                    fastRssiCheckJob = scope.launch {
+                        delay(1500L)
+                        if (isGattConnected && !isNearSessionActive) {
+                            runCatching { activeGatt?.readRemoteRssi() }
+                        }
                     }
                 }
             }
@@ -1468,13 +1537,14 @@ class BleAutoControlService : Service() {
                     lastAutoTriggerMs = hitNow
                     DiagnosticLogger.log(
                         DiagCategory.BLE,
-                        "source=AUTO_BLE approach triggered via=$source rssi=${rssi}dBm threshold=${currentSettings.rssiThresholdDbm}dBm"
+                        "source=AUTO_BLE approach triggered via=$source rssi=${rssi}dBm threshold=${currentSettings.rssiThresholdDbm}dBm hits=$consecutiveHits"
                     )
                     triggerAutoApproachControl(currentSettings, rssi)
                 }
             }
         } else {
             consecutiveHits = 0
+            lastConsecutiveHitMs = 0L
             if (isNearSessionActive) {
                 _liveProximity.value = _liveProximity.value.copy(lastRssiDbm = rssi)
             }
@@ -1487,6 +1557,10 @@ class BleAutoControlService : Service() {
         watchdogJob = null
         burstRescanJob?.cancel()
         burstRescanJob = null
+        fastRssiCheckJob?.cancel()
+        fastRssiCheckJob = null
+        consecutiveHits = 0
+        lastConsecutiveHitMs = 0L
         closeActiveGatt()
         activeMonitoredMac = null
         _liveProximity.value = LiveBleProximityState(
@@ -1508,20 +1582,49 @@ class BleAutoControlService : Service() {
                 val store = app.credentialStore
                 val api = app.apiClient
 
-                // 1. 状态校验：纯蓝牙模式下不阻塞等云端 HTTP；其他模式限制 2.5 秒超时，避免地库无网阻塞蓝牙解锁
+                // 1. 状态校验：纯蓝牙模式下不阻塞等云端 HTTP；其他模式限制 2.5 秒超时，超时/失败时回退读取最近有效 MQTT 状态
                 val status = if (settings.controlChannelMode == ControlChannelMode.BLE_ONLY) {
                     null
                 } else {
                     val statusRes = withTimeoutOrNull(2500L) { api.getCarStatus(phoneMode = Build.MODEL) }
                     (statusRes as? ApiResult.Success)?.data
                 }
-                val isCurrentlyArmed = status?.defenceStatus
-                val isCurrentlyAccOn = status?.acc
+                val nowMs = System.currentTimeMillis()
+                val mqttSnap = freshMqttSnapshot(nowMs)
+                val isCurrentlyArmed = status?.defenceStatus ?: mqttSnap?.defenceStatus
+                val isCurrentlyAccOn = status?.acc ?: mqttSnap?.acc
+                val resolvedSpeed = status?.speed ?: mqttSnap?.speed
+                val isMoving = recordAndCheckMovement(status?.lat, status?.lng, resolvedSpeed, nowMs)
+                val statusSource = when {
+                    status != null -> "carStatus"
+                    mqttSnap != null && (mqttSnap.acc != null || mqttSnap.defenceStatus != null) -> "mqttCache"
+                    else -> "none"
+                }
 
                 DiagnosticLogger.log(
                     DiagCategory.BLE,
-                    "source=AUTO_BLE approach check rssi=${rssi}dBm threshold=${settings.rssiThresholdDbm}dBm defenceStatus=$isCurrentlyArmed acc=$isCurrentlyAccOn protocol=${settings.effectiveProtocol.key}"
+                    "source=AUTO_BLE approach check rssi=${rssi}dBm threshold=${settings.rssiThresholdDbm}dBm defenceStatus=$isCurrentlyArmed acc=$isCurrentlyAccOn statusSource=$statusSource moving=$isMoving protocol=${settings.effectiveProtocol.key}"
                 )
+
+                // 骑行/开机防呆：已知 acc=true 或车辆正在移动，直接拦截靠近自动解锁/启动（防止路上重复发指令响“滴滴滴滴”）
+                if (isCurrentlyAccOn == true || isMoving) {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE approach skipped: riding/power-on guard (acc=$isCurrentlyAccOn moving=$isMoving)"
+                    )
+                    return@launch
+                }
+
+                // carStatus 超时/返回 null 且最近 MQTT 状态也无法确认时，非纯蓝牙模式禁止盲发控车指令
+                if (settings.controlChannelMode != ControlChannelMode.BLE_ONLY &&
+                    (isCurrentlyArmed == null || isCurrentlyAccOn == null)
+                ) {
+                    DiagnosticLogger.log(
+                        DiagCategory.BLE,
+                        "source=AUTO_BLE approach skipped: carStatus & mqtt status unavailable (defenceStatus=$isCurrentlyArmed acc=$isCurrentlyAccOn), no blind send"
+                    )
+                    return@launch
+                }
 
                 if (isCurrentlyArmed == false && (!settings.autoStartAfterUnlock || isCurrentlyAccOn == true)) {
                     DiagnosticLogger.log(
@@ -1635,27 +1738,37 @@ class BleAutoControlService : Service() {
                 val api = app.apiClient
 
                 val status1 = (withTimeoutOrNull(3000L) { api.getCarStatus(phoneMode = Build.MODEL) } as? ApiResult.Success)?.data
-                if (status1 == null) {
+                val nowMs = System.currentTimeMillis()
+                val mqttSnap = freshMqttSnapshot(nowMs)
+                val resolvedAcc = status1?.acc ?: mqttSnap?.acc
+                val resolvedArmed = status1?.defenceStatus ?: mqttSnap?.defenceStatus
+                val resolvedSpeed = status1?.speed ?: mqttSnap?.speed
+                val isMoving = recordAndCheckMovement(status1?.lat, status1?.lng, resolvedSpeed, nowMs)
+
+                if (resolvedAcc == null || resolvedArmed == null) {
                     if (settings.leaveAction == BleLeaveAction.NOTIFY_ONLY) {
                         val msg = "蓝牙已离开超过 ${settings.leaveDelaySeconds} 秒（离线未能核对车况），请确认车辆已锁好"
                         appendAutoControlLog("离开提醒", "leave_notify", true, "[AUTO_BLE] $msg")
                         postEventNotification("铃动离开提醒", msg)
                     } else {
-                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave skipped: carStatus unavailable")
+                        DiagnosticLogger.log(
+                            DiagCategory.BLE,
+                            "source=AUTO_BLE leave skipped: carStatus & mqtt status unavailable (acc=$resolvedAcc defenceStatus=$resolvedArmed)"
+                        )
                     }
                     return@launch
                 }
 
                 // 已断电且已设防，无需重复执行
-                if (!status1.acc && status1.defenceStatus) {
+                if (!resolvedAcc && resolvedArmed) {
                     DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave skipped: already off & armed")
                     return@launch
                 }
 
                 if (settings.leaveAction == BleLeaveAction.NOTIFY_ONLY) {
-                    val stateText = if (status1.acc) "车辆仍处于通电开机状态" else "车辆当前未设防"
+                    val stateText = if (resolvedAcc) "车辆仍处于通电开机状态" else "车辆当前未设防"
                     val msg = "蓝牙已离开超过 ${settings.leaveDelaySeconds} 秒，${stateText}，请注意安全"
-                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave notify posted acc=${status1.acc}")
+                    DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave notify posted acc=$resolvedAcc")
                     appendAutoControlLog("离开提醒", "leave_notify", true, "[AUTO_BLE] $msg")
                     postEventNotification("铃动离开提醒", msg)
                     return@launch
@@ -1665,7 +1778,7 @@ class BleAutoControlService : Service() {
                     settings.leaveAction == BleLeaveAction.CLOUD_STOP_AND_LOCK
                 ) {
                     val channelMode = settings.controlChannelMode
-                    val carSupportsMqtt = status1.supportsCloudMqtt
+                    val carSupportsMqtt = status1?.supportsCloudMqtt ?: store.currentCarSupportsCloudMqtt()
                     if (channelMode == ControlChannelMode.BLE_ONLY) {
                         DiagnosticLogger.log(
                             DiagCategory.BLE,
@@ -1686,20 +1799,30 @@ class BleAutoControlService : Service() {
                         postEventNotification("铃动离开提醒", msg)
                         return@launch
                     }
+                    // 骑行/开机防呆：当前已知 acc=true 或车辆正在移动时，直接拦截离车自动 stop+lock / lock，杜绝骑行中误触发
+                    if (resolvedAcc || isMoving) {
+                        DiagnosticLogger.log(
+                            DiagCategory.BLE,
+                            "source=AUTO_BLE leave ${settings.leaveAction.key} blocked: riding/power-on guard (acc=$resolvedAcc moving=$isMoving)"
+                        )
+                        return@launch
+                    }
                 }
 
                 if (settings.leaveAction == BleLeaveAction.CLOUD_LOCK) {
-                    // 仅设防模式：若车辆仍在通电状态，不直接断电，仅记录跳过
-                    if (status1.acc) {
-                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave cloudLock skipped: acc=true (use cloud_stop_lock to power off)")
-                        return@launch
+                    var lockedOk = sendCommandsViaGlobalMqtt(status1, listOf(VehicleCommand.LOCK))
+                    if (!lockedOk && !isNearSessionActive) {
+                        DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave lock unconfirmed, retrying once")
+                        delay(1500L)
+                        if (!isNearSessionActive) {
+                            lockedOk = sendCommandsViaGlobalMqtt(status1, listOf(VehicleCommand.LOCK))
+                        }
                     }
-                    val lockedOk = sendCommandsViaGlobalMqtt(status1, listOf(VehicleCommand.LOCK))
 
                     val msg = if (lockedOk) {
-                        "蓝牙已离开（已断电）· 已自动云控设防 [MQTT]"
+                        "蓝牙已离开（已断电）· 已确认云控设防 [MQTT]"
                     } else {
-                        "蓝牙已离开 · 云控设防未连通，请手动确认设防 [MQTT]"
+                        "蓝牙已离开 · 云控设防未确认生效，请手动检查车辆状态 [MQTT]"
                     }
                     DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave channel=MQTT action=lock ok=$lockedOk")
                     appendAutoControlLog("离开自动设防", "lock", lockedOk, "[MQTT] $msg")
@@ -1708,53 +1831,35 @@ class BleAutoControlService : Service() {
                 }
 
                 if (settings.leaveAction == BleLeaveAction.CLOUD_STOP_AND_LOCK) {
-                    var finalStatus = status1
-                    if (status1.acc) {
-                        // 静止安全校验：等待 3 秒再次校验，确认未重新靠近且车辆坐标无明显位移，绝不在骑行中断电
-                        delay(3000L)
-                        if (isNearSessionActive) {
-                            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave stop+lock aborted: user returned")
-                            return@launch
-                        }
-                        val status2 = (api.getCarStatus(phoneMode = Build.MODEL) as? ApiResult.Success)?.data
-                        if (status2 == null) {
-                            DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave stop+lock aborted: second carStatus failed")
-                            return@launch
-                        }
-                        finalStatus = status2
-                        if (status1.lat != null && status1.lng != null && status2.lat != null && status2.lng != null &&
-                            status1.lat != 0.0 && status1.lng != 0.0 && status2.lat != 0.0 && status2.lng != 0.0
-                        ) {
-                            val movedMeters = haversineMeters(status1.lat, status1.lng, status2.lat, status2.lng)
-                            if (movedMeters > STATIONARY_MAX_DRIFT_METERS) {
-                                DiagnosticLogger.log(
-                                    DiagCategory.BLE,
-                                    "source=AUTO_BLE leave stop+lock aborted: vehicle moving dist=${String.format(Locale.US, "%.1f", movedMeters)}m"
-                                )
-                                return@launch
-                            }
-                        }
-                    }
-
                     val commands = buildList {
-                        if (finalStatus.acc) add(VehicleCommand.STOP)
-                        if (!finalStatus.defenceStatus) add(VehicleCommand.LOCK)
+                        if (resolvedAcc) add(VehicleCommand.STOP)
+                        if (!resolvedArmed) add(VehicleCommand.LOCK)
                     }
                     if (commands.isEmpty()) {
                         DiagnosticLogger.log(DiagCategory.BLE, "source=AUTO_BLE leave stop+lock skipped: already off & armed")
                         return@launch
                     }
 
-                    val ok = sendCommandsViaGlobalMqtt(finalStatus, commands)
+                    var ok = sendCommandsViaGlobalMqtt(status1, commands)
+                    if (!ok && !isNearSessionActive) {
+                        DiagnosticLogger.log(
+                            DiagCategory.BLE,
+                            "source=AUTO_BLE leave actions=${commands.joinToString("+") { it.commandKey }} unconfirmed, retrying once"
+                        )
+                        delay(1500L)
+                        if (!isNearSessionActive) {
+                            ok = sendCommandsViaGlobalMqtt(status1, commands)
+                        }
+                    }
                     val actionTitle = if (commands.contains(VehicleCommand.STOP)) "离开自动关机+设防" else "离开自动设防"
                     val msg = if (ok) {
                         if (commands.contains(VehicleCommand.STOP)) {
-                            "蓝牙已离开且确认驻车静止 · 已自动关机并设防 [MQTT]"
+                            "蓝牙已离开且确认驻车静止 · 已确认关机并设防 [MQTT]"
                         } else {
-                            "蓝牙已离开 · 已自动设防 [MQTT]"
+                            "蓝牙已离开 · 已确认自动设防 [MQTT]"
                         }
                     } else {
-                        "蓝牙已离开 · 云控指令未连通，请手动确认关机设防 [MQTT]"
+                        "蓝牙已离开 · 云控离车指令未确认生效，请手动检查车辆状态 [MQTT]"
                     }
                     DiagnosticLogger.log(
                         DiagCategory.BLE,
@@ -1892,13 +1997,28 @@ class BleAutoControlService : Service() {
         private const val CHANNEL_EVENT = "lingdong_ble_events"
         private const val NOTIF_ID_GUARD = 4101
         private const val NOTIF_ID_EVENT = 4102
-        private const val REQUIRED_CONSECUTIVE_HITS = 2
+        private const val REQUIRED_CONSECUTIVE_HITS = 3
+        private const val CONSECUTIVE_HIT_WINDOW_MS = 10_000L
         private const val LEAVE_RSSI_HYSTERESIS_DBM = 12
         private const val STATIONARY_MAX_DRIFT_METERS = 12.0
+        private const val MOVING_SPEED_THRESHOLD = 0.5
+        private const val MOVING_POS_WINDOW_MS = 120_000L
+        private const val MQTT_SNAPSHOT_MAX_AGE_MS = 120_000L
         private const val WAKEUP_BURST_MS = 6000L
         private const val GATT_OP_TIMEOUT_MS = 3500L
         private const val MQTT_CONNECT_WAIT_MS = 6000L
-        private const val MQTT_RECEIPT_WAIT_MS = 5000L
+        private const val MQTT_RECEIPT_WAIT_MS = 8000L
+
+        internal fun matchesExpectedMqttState(
+            commands: List<VehicleCommand>,
+            snapshot: com.personal.lingdong.data.mqtt.MqttStatusSnapshot
+        ): Boolean {
+            if (VehicleCommand.STOP in commands && snapshot.acc != false) return false
+            if (VehicleCommand.LOCK in commands && snapshot.defenceStatus != true) return false
+            if (VehicleCommand.UNLOCK in commands && snapshot.defenceStatus != false) return false
+            if (VehicleCommand.START in commands && snapshot.acc != true) return false
+            return true
+        }
 
         @Volatile
         private var activeInstance: BleAutoControlService? = null

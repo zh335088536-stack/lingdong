@@ -38,8 +38,8 @@ android {
         applicationId = "com.personal.lingdong"
         minSdk = 29
         targetSdk = 35
-        versionCode = 13
-        versionName = "1.5.2"
+        versionCode = 14
+        versionName = "1.5.3"
 
         ndk {
             // 仅保留主流 64 位 ARM 架构，剔除高德地图 x86/x86_64/armeabi-v7a 冗余 so，显著减小安装包体积
@@ -51,7 +51,7 @@ android {
         manifestPlaceholders["AMAP_API_KEY"] = amapApiKey
         buildConfigField("String", "AMAP_API_KEY", "\"$amapApiKey\"")
 
-        // 可选：78 帧 / 85 帧 BLE 互操作 AES 协议常量（不硬编码进开源仓库，构建期从 local.properties 或环境变量注入）
+        // 可选：78 帧 / 85 帧 BLE 互操作 AES 协议常量（不硬编码进开源仓库；构建期从 local.properties 或环境变量注入并做轻量字节异或混淆，避免明文字符串直出 DEX 常量池）
         listOf(
             "PROTOCOL_78_KEY",
             "PROTOCOL_85_BB",
@@ -62,8 +62,20 @@ android {
             "PROTOCOL_85_XL",
             "PROTOCOL_85_YY"
         ).forEach { keyName ->
-            val v = readSigningProp(keyName).replace("\"", "")
-            buildConfigField("String", keyName, "\"$v\"")
+            val hex = readSigningProp(keyName).replace("\"", "").trim()
+            val validHex = hex.length == 32 && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+            val expr = if (validHex) {
+                val seed = keyName.hashCode()
+                val encodedBytes = (0 until 16).map { idx ->
+                    val raw = hex.substring(idx * 2, idx * 2 + 2).toInt(16)
+                    val mask = ((seed + idx * 31) xor 0x5A) and 0xFF
+                    (raw xor mask).toByte()
+                }
+                "new byte[]{${encodedBytes.joinToString(",") { "(byte)$it" }}}"
+            } else {
+                "new byte[0]"
+            }
+            buildConfigField("byte[]", "${keyName}_ENC", expr)
         }
     }
 

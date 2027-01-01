@@ -67,7 +67,8 @@ data class MqttChannelState(
 data class MqttStatusSnapshot(
     val arrivalMs: Long = 0L,
     val acc: Boolean? = null,
-    val defenceStatus: Boolean? = null
+    val defenceStatus: Boolean? = null,
+    val speed: Double? = null
 )
 
 class TailgMqttManager(
@@ -107,6 +108,12 @@ class TailgMqttManager(
 
     @Volatile
     private var isConnecting: Boolean = false
+
+    @Volatile
+    private var isReconnecting: Boolean = false
+
+    @Volatile
+    private var lastProbeSentMs: Long = 0L
 
     @Volatile
     private var activeEndpointKey: String? = null
@@ -162,13 +169,13 @@ class TailgMqttManager(
         val gen: Long
         val oldClient: MqttAsyncClient?
         synchronized(connectLock) {
-            // 防重入：若同一目标正在建连或已连接（且非用户手动强刷），直接复用避免并发双实例
+            // 防重入 + 防自动重连竞态：若同一目标正在建连、自动重连中或已连接（且非用户手动强刷），直接复用避免并发双实例
             val existingClient = client
             val sameEndpoint = activeEndpointKey == endpointKey
-            if (!userInitiated && sameEndpoint && (isConnecting || existingClient?.isConnected == true)) {
+            if (!userInitiated && sameEndpoint && (isConnecting || isReconnecting || existingClient?.isConnected == true)) {
                 DiagnosticLogger.log(
                     DiagCategory.MQTT,
-                    "connect skipped (re-entrant guard): isConnecting=$isConnecting isConnected=${existingClient?.isConnected == true}"
+                    "connect skipped (re-entrant guard): isConnecting=$isConnecting isReconnecting=$isReconnecting isConnected=${existingClient?.isConnected == true}"
                 )
                 return
             }
@@ -180,6 +187,7 @@ class TailgMqttManager(
             // 递增连接代数并摘除旧实例，释放锁后异步关闭避免阻塞调用线程/死锁
             gen = connectionGeneration.incrementAndGet()
             isConnecting = true
+            isReconnecting = false
             activeEndpointKey = endpointKey
             activeImei = targetImei
             oldClient = client
@@ -238,6 +246,7 @@ class TailgMqttManager(
                             true
                         } else {
                             isConnecting = false
+                            isReconnecting = false
                             false
                         }
                     }
@@ -253,11 +262,19 @@ class TailgMqttManager(
                         )
                     }
                     subscribeTopics(mqttClient, topics)
-                    sendStatusProbe(mqttClient, targetImei)
+                    val now = System.currentTimeMillis()
+                    if (!reconnect || now - lastProbeSentMs >= PROBE_MIN_INTERVAL_MS) {
+                        lastProbeSentMs = now
+                        sendStatusProbe(mqttClient, targetImei)
+                    }
                 }
 
                 override fun connectionLost(cause: Throwable?) {
-                    if (connectionGeneration.get() != gen) return
+                    synchronized(connectLock) {
+                        if (connectionGeneration.get() != gen) return
+                        // Paho automaticReconnect 会在后台接管重连，标记 isReconnecting 防止外部并发重建双实例
+                        isReconnecting = true
+                    }
                     val reason = classifyMqttFailure(cause, cleanedHost, resolvedPort)
                     DiagnosticLogger.log(DiagCategory.MQTT, "connectionLost gen=$gen: $reason | chain=${formatCauseChain(cause)}")
                     _state.update {
@@ -270,10 +287,14 @@ class TailgMqttManager(
                     val payload = message?.payload?.toString(Charsets.UTF_8).orEmpty()
                     var parsedAcc: Boolean? = null
                     var parsedDefence: Boolean? = null
+                    var parsedSpeed: Double? = null
                     val safeKeys = runCatching {
                         val obj = org.json.JSONObject(payload)
-                        parsedAcc = parseLooseBoolean(obj.opt("ACC")) ?: parseLooseBoolean(obj.opt("acc"))
-                        parsedDefence = parseLooseBoolean(obj.opt("defenceStatus"))
+                        val data = obj.optJSONObject("data") ?: obj
+                        parsedAcc = parseLooseBoolean(data.opt("ACC")) ?: parseLooseBoolean(data.opt("acc"))
+                        parsedDefence = parseLooseBoolean(data.opt("defenceStatus"))
+                        parsedSpeed = data.opt("speed")?.toString()?.toDoubleOrNull()
+                            ?: data.opt("gpsSpeed")?.toString()?.toDoubleOrNull()
                         obj.keys().asSequence().take(16).joinToString(",")
                     }.getOrDefault("non-json")
                     val topicStr = topic.orEmpty()
@@ -282,7 +303,8 @@ class TailgMqttManager(
                         _lastStatusSnapshot.value = MqttStatusSnapshot(
                             arrivalMs = now,
                             acc = parsedAcc,
-                            defenceStatus = parsedDefence
+                            defenceStatus = parsedDefence,
+                            speed = parsedSpeed
                         )
                         _lastStatusArrivalMs.value = now
                     }
@@ -306,8 +328,11 @@ class TailgMqttManager(
             val options = MqttConnectOptions().apply {
                 isCleanSession = true
                 isAutomaticReconnect = true
+                // 放宽后台断网重连最大退避至 30s，避免网络波动/UnknownHostException 时高频重连风暴
+                maxReconnectDelay = 30_000
                 connectionTimeout = 15
-                keepAliveInterval = 45
+                // 30s 心跳避免后台 NAT/服务端约 90s 空闲超时触发 EOFException
+                keepAliveInterval = 30
                 if (!username.isNullOrBlank()) userName = username
                 if (!password.isNullOrBlank()) this.password = password.toCharArray()
                 socketFactory = scopedSslFactory
@@ -334,6 +359,7 @@ class TailgMqttManager(
                             true
                         } else {
                             isConnecting = false
+                            isReconnecting = false
                             false
                         }
                     }
@@ -355,6 +381,7 @@ class TailgMqttManager(
                     synchronized(connectLock) {
                         if (connectionGeneration.get() == gen) {
                             isConnecting = false
+                            isReconnecting = false
                             if (client === mqttClient) {
                                 client = null
                                 activeEndpointKey = null
@@ -375,6 +402,7 @@ class TailgMqttManager(
             synchronized(connectLock) {
                 if (connectionGeneration.get() == gen) {
                     isConnecting = false
+                    isReconnecting = false
                     if (client === createdClient) {
                         client = null
                         activeEndpointKey = null
@@ -597,6 +625,7 @@ class TailgMqttManager(
         synchronized(connectLock) {
             connectionGeneration.incrementAndGet()
             isConnecting = false
+            isReconnecting = false
             activeEndpointKey = null
             existing = client
             client = null
@@ -789,6 +818,7 @@ class TailgMqttManager(
     companion object {
         const val DEFAULT_HOST = "excluster4.tailgdd.com"
         const val DEFAULT_TLS_PORT = 6668
+        private const val PROBE_MIN_INTERVAL_MS = 60_000L
 
         private val closeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
             Thread(r, "lingdong-mqtt-close").apply { isDaemon = true }
